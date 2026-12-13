@@ -51,18 +51,17 @@ impl Matvec {
         self.ty
     }
 
-    /// Encode `y = W * x (+ bias) (+ y)` where `w` is the quantized weight
-    /// buffer (`n_out x n_in`).
-    pub fn encode(
+    /// Build the bind group and dispatch geometry for `y = W * x`.
+    pub fn bind(
         &self,
-        rec: &mut Recorder,
+        gpu: &Gpu,
         w: &wgpu::Buffer,
         x: &wgpu::Buffer,
         y: &wgpu::Buffer,
         bias: &wgpu::Buffer,
         n_in: u32,
         n_out: u32,
-    ) {
+    ) -> MatvecBinding {
         let row_bytes = self.ty.nbytes(n_in as usize) as u32;
         let fast = matches!(self.ty, GgmlType::Q4K | GgmlType::Q6K);
         let (tpr, rows_per_wg) = if fast {
@@ -85,11 +84,60 @@ impl Matvec {
             rows_per_wg,
             tpr,
         };
-        self.kernel.encode(
-            rec,
-            bytemuck::bytes_of(&params),
-            &[w, x, y, bias],
-            (gx, gy, 1),
+        let ubuf = gpu.uniform_bytes(bytemuck::bytes_of(&params), "matvec params");
+        let bg = self.kernel.bind(
+            gpu,
+            &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: w.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: x.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: y.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: bias.as_entire_binding(),
+                },
+            ],
         );
+        MatvecBinding {
+            bg,
+            groups: (gx, gy, 1),
+        }
     }
+
+    pub fn dispatch(&self, pg: &mut crate::kernel::PassGroup, b: &MatvecBinding) {
+        pg.dispatch(&self.kernel, &b.bg, b.groups);
+    }
+
+    /// Encode `y = W * x (+ bias) (+ y)` where `w` is the quantized weight
+    /// buffer (`n_out x n_in`).
+    pub fn encode(
+        &self,
+        rec: &mut Recorder,
+        w: &wgpu::Buffer,
+        x: &wgpu::Buffer,
+        y: &wgpu::Buffer,
+        bias: &wgpu::Buffer,
+        n_in: u32,
+        n_out: u32,
+    ) {
+        let b = self.bind(rec.gpu, w, x, y, bias, n_in, n_out);
+        rec.dispatch(&self.kernel, &b.bg, b.groups);
+    }
+}
+
+pub struct MatvecBinding {
+    pub bg: wgpu::BindGroup,
+    pub groups: (u32, u32, u32),
 }

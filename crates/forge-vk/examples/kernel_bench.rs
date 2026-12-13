@@ -154,6 +154,6 @@ fn main() {
     let gpu = Gpu::new().unwrap();
     println!("{} ({:?})", gpu.info.name, gpu.info.backend);
     bench(&gpu, GgmlType::F32, 896, 151936, 10);
-    bench(&gpu, GgmlType::Q8_0, 896, 151936, 10);
-    bench(&gpu, GgmlType::Q4K, 4096, 4096, 20);
+    bench(&gpu, GgmlType::Q8_0, 896, 151936, 300);
+    bench(&gpu, GgmlType::Q4K, 4096, 4096, 300);
 }

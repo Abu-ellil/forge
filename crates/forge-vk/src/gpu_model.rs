@@ -347,8 +347,8 @@ impl<'a> GpuModel<'a> {
             let q_bias = layer.q_b.as_ref().unwrap_or(&self.dummy_bias);
             let k_bias = layer.k_b.as_ref().unwrap_or(&self.dummy_bias);
             let v_bias = layer.v_b.as_ref().unwrap_or(&self.dummy_bias);
-            self.mv(layer.q_ty, true, false).encode(
-                &mut rec,
+            let q_bind = self.mv(layer.q_ty, true, false).bind(
+                &self.gpu,
                 &layer.q_w,
                 &self.xb,
                 &self.q,
@@ -356,8 +356,8 @@ impl<'a> GpuModel<'a> {
                 cfg.n_embd as u32,
                 (cfg.n_head * hd) as u32,
             );
-            self.mv(layer.k_ty, true, false).encode(
-                &mut rec,
+            let k_bind = self.mv(layer.k_ty, true, false).bind(
+                &self.gpu,
                 &layer.k_w,
                 &self.xb,
                 &self.k,
@@ -365,8 +365,8 @@ impl<'a> GpuModel<'a> {
                 cfg.n_embd as u32,
                 kv_dim as u32,
             );
-            self.mv(layer.v_ty, true, false).encode(
-                &mut rec,
+            let v_bind = self.mv(layer.v_ty, true, false).bind(
+                &self.gpu,
                 &layer.v_w,
                 &self.xb,
                 &self.v,
@@ -374,6 +374,11 @@ impl<'a> GpuModel<'a> {
                 cfg.n_embd as u32,
                 kv_dim as u32,
             );
+            rec.group(|pg| {
+                self.mv(layer.q_ty, true, false).dispatch(pg, &q_bind);
+                self.mv(layer.k_ty, true, false).dispatch(pg, &k_bind);
+                self.mv(layer.v_ty, true, false).dispatch(pg, &v_bind);
+            });
 
             #[repr(C)]
             #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -384,28 +389,30 @@ impl<'a> GpuModel<'a> {
                 freq_base: f32,
             }
             let half = (hd / 2) as u32;
-            self.kernels.rope.encode(
-                &mut rec,
-                bytemuck::bytes_of(&RopeP {
-                    n_heads: cfg.n_head as u32,
-                    head_dim: hd as u32,
-                    pos: pos as u32,
-                    freq_base: cfg.rope_theta,
-                }),
-                &[&self.q],
-                (((cfg.n_head as u32 * half).div_ceil(256)), 1, 1),
-            );
-            self.kernels.rope.encode(
-                &mut rec,
-                bytemuck::bytes_of(&RopeP {
-                    n_heads: cfg.n_head_kv as u32,
-                    head_dim: hd as u32,
-                    pos: pos as u32,
-                    freq_base: cfg.rope_theta,
-                }),
-                &[&self.k],
-                (((cfg.n_head_kv as u32 * half).div_ceil(256)), 1, 1),
-            );
+            let rp_q = RopeP {
+                n_heads: cfg.n_head as u32,
+                head_dim: hd as u32,
+                pos: pos as u32,
+                freq_base: cfg.rope_theta,
+            };
+            let rp_k = RopeP {
+                n_heads: cfg.n_head_kv as u32,
+                ..rp_q
+            };
+            let q_rope =
+                self.kernels
+                    .rope
+                    .prepare(&self.gpu, bytemuck::bytes_of(&rp_q), &[&self.q]);
+            let k_rope =
+                self.kernels
+                    .rope
+                    .prepare(&self.gpu, bytemuck::bytes_of(&rp_k), &[&self.k]);
+            let gq = (cfg.n_head as u32 * half).div_ceil(256);
+            let gk = (cfg.n_head_kv as u32 * half).div_ceil(256);
+            rec.group(|pg| {
+                pg.dispatch(&self.kernels.rope, &q_rope, (gq, 1, 1));
+                pg.dispatch(&self.kernels.rope, &k_rope, (gk, 1, 1));
+            });
 
             rec.copy(&self.k, 0, &layer.k_cache, (pos * kv_dim * 4) as u64, (kv_dim * 4) as u64);
             rec.copy(&self.v, 0, &layer.v_cache, (pos * kv_dim * 4) as u64, (kv_dim * 4) as u64);
@@ -458,8 +465,8 @@ impl<'a> GpuModel<'a> {
                 &[&self.x, &layer.ffn_norm, &self.xb],
                 (1, 1, 1),
             );
-            self.mv(layer.gate_ty, false, false).encode(
-                &mut rec,
+            let gate_bind = self.mv(layer.gate_ty, false, false).bind(
+                &self.gpu,
                 &layer.gate_w,
                 &self.xb,
                 &self.gate,
@@ -467,8 +474,8 @@ impl<'a> GpuModel<'a> {
                 cfg.n_embd as u32,
                 cfg.n_ff as u32,
             );
-            self.mv(layer.up_ty, false, false).encode(
-                &mut rec,
+            let up_bind = self.mv(layer.up_ty, false, false).bind(
+                &self.gpu,
                 &layer.up_w,
                 &self.xb,
                 &self.up,
@@ -476,6 +483,10 @@ impl<'a> GpuModel<'a> {
                 cfg.n_embd as u32,
                 cfg.n_ff as u32,
             );
+            rec.group(|pg| {
+                self.mv(layer.gate_ty, false, false).dispatch(pg, &gate_bind);
+                self.mv(layer.up_ty, false, false).dispatch(pg, &up_bind);
+            });
             #[repr(C)]
             #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
             struct N {

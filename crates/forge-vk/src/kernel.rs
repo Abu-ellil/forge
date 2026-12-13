@@ -50,15 +50,13 @@ impl Kernel {
         })
     }
 
-    /// Encode a dispatch with a uniform param block followed by `bufs`.
-    pub fn encode(
+    /// Create a bind group for a uniform param block followed by `bufs`.
+    pub fn prepare(
         &self,
-        rec: &mut Recorder,
+        gpu: &Gpu,
         params: &[u8],
         bufs: &[&wgpu::Buffer],
-        groups: (u32, u32, u32),
-    ) {
-        let gpu = rec.gpu;
+    ) -> wgpu::BindGroup {
         let ubuf = gpu.uniform_bytes(params, "params");
         let mut entries = vec![wgpu::BindGroupEntry {
             binding: 0,
@@ -70,7 +68,18 @@ impl Kernel {
                 resource: b.as_entire_binding(),
             });
         }
-        let bg = self.bind(gpu, &entries);
+        self.bind(gpu, &entries)
+    }
+
+    /// Encode a dispatch with a uniform param block followed by `bufs`.
+    pub fn encode(
+        &self,
+        rec: &mut Recorder,
+        params: &[u8],
+        bufs: &[&wgpu::Buffer],
+        groups: (u32, u32, u32),
+    ) {
+        let bg = self.prepare(rec.gpu, params, bufs);
         rec.dispatch(self, &bg, groups);
     }
 }
