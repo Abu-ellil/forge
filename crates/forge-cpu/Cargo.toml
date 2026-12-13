@@ -1,0 +1,9 @@
+[package]
+name = "forge-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CPU reference implementation of the Forge transformer inference"
+
+[dependencies]
+forge-core = { path = "../forge-core" }

@@ -1,0 +1,14 @@
+[package]
+name = "forge-vk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vulkan compute backend for Forge (wgpu + WGSL kernels)"
+
+[dependencies]
+bytemuck = "1.25.2"
+forge-core = { path = "../forge-core" }
+wgpu = "31.0.1"
+
+[dev-dependencies]
+forge-cpu = { path = "../forge-cpu" }

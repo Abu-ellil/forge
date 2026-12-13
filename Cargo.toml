@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/forge-core", "crates/forge-cpu", "crates/forge-cli", "crates/forge-vk"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3

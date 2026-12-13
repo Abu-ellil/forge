@@ -1,0 +1,11 @@
+//! CPU reference implementation of the transformer forward pass.
+//!
+//! This is the correctness baseline: it is simple, scalar and easy to debug.
+//! The Vulkan backend is validated against the logits produced here.
+
+pub mod matmul;
+pub mod ops;
+pub mod sampler;
+pub mod transformer;
+
+pub use transformer::Engine;
