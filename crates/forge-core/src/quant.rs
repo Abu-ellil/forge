@@ -40,6 +40,8 @@ pub enum GgmlType {
     F64,
     Iq1M,
     BF16,
+    Q1_0,
+    Q2_0,
     Unknown(u32),
 }
 
@@ -76,6 +78,8 @@ impl GgmlType {
             28 => F64,
             29 => Iq1M,
             30 => BF16,
+            41 => Q1_0,
+            42 => Q2_0,
             other => Unknown(other),
         }
     }
@@ -112,6 +116,8 @@ impl GgmlType {
             F64 => 28,
             Iq1M => 29,
             BF16 => 30,
+            Q1_0 => 41,
+            Q2_0 => 42,
             Unknown(v) => *v,
         }
     }
@@ -148,6 +154,8 @@ impl GgmlType {
             F64 => "F64",
             Iq1M => "IQ1_M",
             BF16 => "BF16",
+            Q1_0 => "Q1_0",
+            Q2_0 => "Q2_0",
             Unknown(_) => "UNKNOWN",
         }
     }
@@ -158,6 +166,8 @@ impl GgmlType {
         match self {
             F32 | F16 | BF16 | I8 | I16 | I32 | I64 | F64 => 1,
             Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q8_1 | Iq4Nl => 32,
+            Q1_0 => 128,
+            Q2_0 => 64,
             Q2K | Q3K | Q4K | Q5K | Q6K | Q8K | Iq2Xxs | Iq2Xs | Iq3Xxs | Iq1S | Iq3S | Iq2S
             | Iq4Xs | Iq1M => 256,
             Unknown(_) => 1,
@@ -197,6 +207,8 @@ impl GgmlType {
             Iq2S => 82,
             Iq4Xs => 136,
             Iq1M => 56,
+            Q1_0 => 18,
+            Q2_0 => 18,
             Unknown(_) => 1,
         }
     }
@@ -552,6 +564,26 @@ pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
                     let q = blk[2 + j];
                     y[j] = d * KVALUES[(q & 0xF) as usize] as f32;
                     y[j + 16] = d * KVALUES[(q >> 4) as usize] as f32;
+                }
+            }
+        }
+        Q1_0 => {
+            for (bi, blk) in src.chunks_exact(18).enumerate() {
+                let d = f16_at(blk, 0);
+                let y = &mut dst[bi * 128..bi * 128 + 128];
+                for j in 0..128 {
+                    let bit = (blk[2 + j / 8] >> (j % 8)) & 1;
+                    y[j] = if bit != 0 { d } else { -d };
+                }
+            }
+        }
+        Q2_0 => {
+            for (bi, blk) in src.chunks_exact(18).enumerate() {
+                let d = f16_at(blk, 0);
+                let y = &mut dst[bi * 64..bi * 64 + 64];
+                for j in 0..64 {
+                    let q = (blk[2 + j / 4] >> ((j % 4) * 2)) & 3;
+                    y[j] = (q as i32 - 1) as f32 * d;
                 }
             }
         }

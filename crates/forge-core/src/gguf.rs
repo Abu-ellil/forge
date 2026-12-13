@@ -196,8 +196,10 @@ impl Gguf {
             let end = tensor_data_offset + t.offset + t.nbytes();
             if end > bytes.len() as u64 {
                 return Err(Error::Format(format!(
-                    "tensor '{}' ({} bytes at offset {}) overflows file of {} bytes (data starts at {})",
+                    "tensor '{}' ({}-id{} {} bytes at offset {}) overflows file of {} bytes (data starts at {})",
                     t.name,
+                    t.ty.name(),
+                    t.ty.id(),
                     t.nbytes(),
                     t.offset,
                     bytes.len(),
