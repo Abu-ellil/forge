@@ -13,6 +13,8 @@ const N_HEAD_KV: usize = 2;
 const HEAD_DIM: usize = N_EMBD / N_HEAD;
 const VOCAB: usize = 128;
 const CTX: usize = 64;
+const N_EXPERTS: usize = 4;
+const N_EXPERTS_USED: usize = 2;
 
 fn put_string(b: &mut Vec<u8>, s: &[u8]) {
     b.extend_from_slice(&(s.len() as u64).to_le_bytes());
@@ -70,7 +72,7 @@ fn t(name: &'static str, dims: &[u64], seed: usize) -> Tensor {
     }
 }
 
-fn build_model() -> Vec<u8> {
+fn build_model(moe: bool) -> Vec<u8> {
     let mut tensors: Vec<Tensor> = Vec::new();
     tensors.push(t("token_embd.weight", &[N_EMBD as u64, VOCAB as u64], 1));
     tensors.push(t("output_norm.weight", &[N_EMBD as u64], 2));
@@ -113,24 +115,61 @@ fn build_model() -> Vec<u8> {
             seed,
         ));
         seed += 1000;
-        tensors.push(t(
-            Box::leak(format!("blk.{l}.ffn_gate.weight").into_boxed_str()),
-            &[N_EMBD as u64, N_FF as u64],
-            seed,
-        ));
-        seed += 1000;
-        tensors.push(t(
-            Box::leak(format!("blk.{l}.ffn_up.weight").into_boxed_str()),
-            &[N_EMBD as u64, N_FF as u64],
-            seed,
-        ));
-        seed += 1000;
-        tensors.push(t(
-            Box::leak(format!("blk.{l}.ffn_down.weight").into_boxed_str()),
-            &[N_FF as u64, N_EMBD as u64],
-            seed,
-        ));
-        seed += 1000;
+        if moe {
+            tensors.push(t(
+                Box::leak(format!("blk.{l}.ffn_gate_inp.weight").into_boxed_str()),
+                &[N_EMBD as u64, N_EXPERTS as u64],
+                seed,
+            ));
+            seed += 1000;
+            for name in ["ffn_gate_exps", "ffn_up_exps"] {
+                tensors.push(t(
+                    Box::leak(format!("blk.{l}.{name}.weight").into_boxed_str()),
+                    &[N_EMBD as u64, N_FF as u64, N_EXPERTS as u64],
+                    seed,
+                ));
+                seed += 1000;
+            }
+            tensors.push(t(
+                Box::leak(format!("blk.{l}.ffn_down_exps.weight").into_boxed_str()),
+                &[N_FF as u64, N_EMBD as u64, N_EXPERTS as u64],
+                seed,
+            ));
+            seed += 1000;
+            for name in ["ffn_gate_shexp", "ffn_up_shexp"] {
+                tensors.push(t(
+                    Box::leak(format!("blk.{l}.{name}.weight").into_boxed_str()),
+                    &[N_EMBD as u64, N_FF as u64],
+                    seed,
+                ));
+                seed += 1000;
+            }
+            tensors.push(t(
+                Box::leak(format!("blk.{l}.ffn_down_shexp.weight").into_boxed_str()),
+                &[N_FF as u64, N_EMBD as u64],
+                seed,
+            ));
+            seed += 1000;
+        } else {
+            tensors.push(t(
+                Box::leak(format!("blk.{l}.ffn_gate.weight").into_boxed_str()),
+                &[N_EMBD as u64, N_FF as u64],
+                seed,
+            ));
+            seed += 1000;
+            tensors.push(t(
+                Box::leak(format!("blk.{l}.ffn_up.weight").into_boxed_str()),
+                &[N_EMBD as u64, N_FF as u64],
+                seed,
+            ));
+            seed += 1000;
+            tensors.push(t(
+                Box::leak(format!("blk.{l}.ffn_down.weight").into_boxed_str()),
+                &[N_FF as u64, N_EMBD as u64],
+                seed,
+            ));
+            seed += 1000;
+        }
     }
 
     let mut b = Vec::new();
@@ -138,7 +177,7 @@ fn build_model() -> Vec<u8> {
     b.extend_from_slice(&3u32.to_le_bytes());
     b.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
 
-    let n_kv = 11;
+    let n_kv = 11 + if moe { 2 } else { 0 };
     b.extend_from_slice(&(n_kv as u64).to_le_bytes());
     kv_string(&mut b, "general.architecture", "llama");
     kv_u32(&mut b, "llama.context_length", CTX as u32);
@@ -150,6 +189,10 @@ fn build_model() -> Vec<u8> {
     kv_f32(&mut b, "llama.attention.layer_norm_rms_epsilon", 1e-5);
     kv_f32(&mut b, "llama.rope.freq_base", 10000.0);
     kv_string(&mut b, "tokenizer.ggml.model", "llama");
+    if moe {
+        kv_u32(&mut b, "llama.expert_count", N_EXPERTS as u32);
+        kv_u32(&mut b, "llama.expert_used_count", N_EXPERTS_USED as u32);
+    }
     kv_tokens(&mut b, VOCAB);
 
     // tensor infos, each tensor aligned to 32 bytes
@@ -187,7 +230,7 @@ fn build_model() -> Vec<u8> {
 
 #[test]
 fn tiny_model_forward() {
-    let g = Gguf::parse(build_model()).unwrap();
+    let g = Gguf::parse(build_model(false)).unwrap();
     let mut e = Engine::new(&g).unwrap();
     assert_eq!(e.cfg.n_embd, N_EMBD);
     assert_eq!(e.cfg.n_head_kv, N_HEAD_KV);
@@ -202,7 +245,7 @@ fn tiny_model_forward() {
 
 #[test]
 fn tiny_model_deterministic_and_kv_cache() {
-    let g = Gguf::parse(build_model()).unwrap();
+    let g = Gguf::parse(build_model(false)).unwrap();
 
     // same weights -> same logits
     let mut a = Engine::new(&g).unwrap();
@@ -219,4 +262,19 @@ fn tiny_model_deterministic_and_kv_cache() {
     c.forward(1).unwrap();
     let second_fresh = c.forward(2).unwrap();
     assert_eq!(second, second_fresh);
+}
+
+#[test]
+fn tiny_moe_forward() {
+    let g = Gguf::parse(build_model(true)).unwrap();
+    assert_eq!(Engine::new(&g).unwrap().cfg.n_expert, N_EXPERTS);
+
+    let mut e = Engine::new(&g).unwrap();
+    let logits = e.forward(3).unwrap();
+    assert_eq!(logits.len(), VOCAB);
+    for (i, &v) in logits.iter().enumerate() {
+        assert!(v.is_finite(), "logit {i} is not finite: {v}");
+    }
+    let mut e2 = Engine::new(&g).unwrap();
+    assert_eq!(logits, e2.forward(3).unwrap());
 }

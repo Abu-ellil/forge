@@ -193,7 +193,7 @@ fn real_main() -> Result<(), String> {
                     );
                     generate(&mut eng, &prompt_ids, &tok, &args)
                 } else {
-                    let cpu = Engine::new(&g).map_err(|e| e.to_string())?;
+                    let cpu = Engine::new_with_ctx(&g, args.ctx.unwrap_or(usize::MAX)).map_err(|e| e.to_string())?;
                     eprintln!(
                         "arch {} layers {} ({} gpu + {} cpu) embd {} heads {} kv-heads {} ff {}",
                         cpu.cfg.arch,
@@ -213,7 +213,7 @@ fn real_main() -> Result<(), String> {
                     generate(&mut hy, &prompt_ids, &tok, &args)
                 }
             } else {
-                let mut eng = Engine::new(&g).map_err(|e| e.to_string())?;
+                let mut eng = Engine::new_with_ctx(&g, args.ctx.unwrap_or(usize::MAX)).map_err(|e| e.to_string())?;
                 if let Some(c) = args.ctx {
                     eng.cfg.n_ctx = c.min(eng.cfg.n_ctx);
                 }

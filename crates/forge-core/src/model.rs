@@ -24,6 +24,10 @@ pub struct Config {
     pub rope_theta: f32,
     pub rope_dim: usize,
     pub attn_qkv_bias: bool,
+    /// Number of experts in MoE layers (0 for dense models).
+    pub n_expert: usize,
+    /// Experts activated per token.
+    pub n_expert_used: usize,
 }
 
 impl Config {
@@ -78,6 +82,8 @@ impl Config {
             rope_theta: get("rope.freq_base").and_then(|v| v.as_f32()).unwrap_or(10_000.0),
             rope_dim,
             attn_qkv_bias: g.tensor_info("blk.0.attn_q.bias").is_some(),
+            n_expert: get("expert_count").and_then(|v| v.as_usize()).unwrap_or(0),
+            n_expert_used: get("expert_used_count").and_then(|v| v.as_usize()).unwrap_or(0),
             arch,
         })
     }

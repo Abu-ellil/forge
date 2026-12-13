@@ -92,6 +92,11 @@ impl<'a> GpuModel<'a> {
         let cfg = Config::from_gguf(g)?;
         let max_ctx = max_ctx.min(cfg.n_ctx).min(MAX_CTX_GPU);
         let tm = TensorMap::new(g);
+        if tm.get("blk.0.ffn_gate_inp.weight").is_some() {
+            return Err(Error::Unsupported(
+                "MoE models are not supported on the GPU backend yet; run without --gpu".into(),
+            ));
+        }
 
         let debug = std::env::var("FORGE_DEBUG").is_ok();
         let uploaded = std::cell::Cell::new(0u64);

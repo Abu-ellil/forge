@@ -20,7 +20,14 @@ pub struct Engine<'a> {
 
 impl<'a> Engine<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
-        let cfg = Config::from_gguf(g)?;
+        Self::new_with_ctx(g, usize::MAX)
+    }
+
+    /// Like `new` but caps the context length (and therefore the KV cache)
+    /// before anything is allocated.
+    pub fn new_with_ctx(g: &'a Gguf, max_ctx: usize) -> Result<Self> {
+        let mut cfg = Config::from_gguf(g)?;
+        cfg.n_ctx = cfg.n_ctx.min(max_ctx);
         if cfg.n_embd != cfg.n_head * cfg.head_dim {
             return Err(Error::Unsupported(format!(
                 "n_embd {} != n_head {} * head_dim {}",
@@ -60,6 +67,19 @@ impl<'a> Engine<'a> {
     fn mm(&self, name: &str, x: &[f32], y: &mut [f32]) -> Result<()> {
         let ti = self.tm.require(name)?;
         matvec(ti.ty, self.g.tensor_data(ti), x, y)
+    }
+
+    /// Matvec against expert `e` of a stacked expert tensor
+    /// (`[in, out, n_expert]`).
+    fn mm_expert(&self, name: &str, e: usize, x: &[f32], y: &mut [f32]) -> Result<()> {
+        let ti = self.tm.require(name)?;
+        let slab = ti.ty.nbytes(ti.dims[0] as usize * ti.dims[1] as usize);
+        let data = self.g.tensor_data(ti);
+        let start = e * slab;
+        if start + slab > data.len() {
+            return Err(Error::Format(format!("expert {e} out of range in {name}")));
+        }
+        matvec(ti.ty, &data[start..start + slab], x, y)
     }
 
     fn maybe_bias(&self, name: &str, y: &mut [f32]) -> Result<()> {
@@ -152,13 +172,56 @@ impl<'a> Engine<'a> {
             let norm_w = self.tensor_f32(&p("ffn_norm.weight"))?;
             rms_norm(x, &norm_w, cfg.rms_eps, &mut xb);
 
-            self.mm(&p("ffn_gate.weight"), &xb, &mut gate)?;
-            self.mm(&p("ffn_up.weight"), &xb, &mut up)?;
-            for i in 0..cfg.n_ff {
-                gate[i] = silu(gate[i]) * up[i];
+            if cfg.n_expert > 0 {
+                // MoE: router -> top-k experts (+ optional shared expert)
+                let mut router = vec![0f32; cfg.n_expert];
+                self.mm(&p("ffn_gate_inp.weight"), &xb, &mut router)?;
+                self.maybe_bias(&p("ffn_gate_inp.bias"), &mut router)?;
+                softmax(&mut router);
+
+                let mut idx: Vec<usize> = (0..cfg.n_expert).collect();
+                idx.sort_by(|&a, &b| {
+                    router[b]
+                        .partial_cmp(&router[a])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let k = cfg.n_expert_used.max(1).min(cfg.n_expert);
+                let selected = &idx[..k];
+                let wsum: f32 = selected.iter().map(|&e| router[e]).sum();
+                let inv = if wsum > 0.0 { 1.0 / wsum } else { 0.0 };
+
+                for &e in selected {
+                    let we = router[e] * inv;
+                    self.mm_expert(&p("ffn_gate_exps.weight"), e, &xb, &mut gate)?;
+                    self.mm_expert(&p("ffn_up_exps.weight"), e, &xb, &mut up)?;
+                    for i in 0..cfg.n_ff {
+                        gate[i] = silu(gate[i]) * up[i];
+                    }
+                    self.mm_expert(&p("ffn_down_exps.weight"), e, &gate, &mut down)?;
+                    for i in 0..n_embd {
+                        x[i] += down[i] * we;
+                    }
+                }
+
+                // shared expert (Qwen-style), always active
+                if self.tm.get(&p("ffn_gate_shexp.weight")).is_some() {
+                    self.mm(&p("ffn_gate_shexp.weight"), &xb, &mut gate)?;
+                    self.mm(&p("ffn_up_shexp.weight"), &xb, &mut up)?;
+                    for i in 0..cfg.n_ff {
+                        gate[i] = silu(gate[i]) * up[i];
+                    }
+                    self.mm(&p("ffn_down_shexp.weight"), &gate, &mut down)?;
+                    add_inplace(x, &down);
+                }
+            } else {
+                self.mm(&p("ffn_gate.weight"), &xb, &mut gate)?;
+                self.mm(&p("ffn_up.weight"), &xb, &mut up)?;
+                for i in 0..cfg.n_ff {
+                    gate[i] = silu(gate[i]) * up[i];
+                }
+                self.mm(&p("ffn_down.weight"), &gate, &mut down)?;
+                add_inplace(x, &down);
             }
-            self.mm(&p("ffn_down.weight"), &gate, &mut down)?;
-            add_inplace(x, &down);
         }
         Ok(())
     }
