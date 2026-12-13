@@ -124,14 +124,17 @@ fn matvec_all_types_match_cpu() {
         let mut y_cpu = vec![0f32; n_out];
         matvec_cpu(ty, &w, &x, &mut y_cpu).unwrap();
 
-        let mv = Matvec::new(&gpu, ty).unwrap();
+        let mv = Matvec::new(&gpu, ty, false, false).unwrap();
         let words: Vec<u32> = w
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect();
         let wbuf = gpu.storage_buffer(&words, "w");
         let ybuf = gpu.empty_buffer((n_out * 4) as u64, "y");
-        mv.run(&gpu, &wbuf, &xbuf, &ybuf, n_in as u32, n_out as u32);
+        let dummy_bias = gpu.storage_buffer(&[0f32; 4], "bias");
+        let mut rec = forge_vk::kernel::Recorder::new(&gpu);
+        mv.encode(&mut rec, &wbuf, &xbuf, &ybuf, &dummy_bias, n_in as u32, n_out as u32);
+        rec.submit();
 
         let raw = gpu.read_buffer(&ybuf, (n_out * 4) as u64);
         let y_gpu: Vec<f32> = raw

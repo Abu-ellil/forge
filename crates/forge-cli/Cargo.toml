@@ -8,3 +8,4 @@ description = "Command line interface for the Forge inference engine"
 [dependencies]
 forge-core = { path = "../forge-core" }
 forge-cpu = { path = "../forge-cpu" }
+forge-vk = { version = "0.1.0", path = "../forge-vk" }

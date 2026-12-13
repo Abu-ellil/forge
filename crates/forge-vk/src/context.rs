@@ -26,11 +26,12 @@ impl Gpu {
         .map_err(|e| format!("no Vulkan adapter: {e}"))?;
 
         let info = adapter.get_info();
+        let limits = adapter.limits();
 
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("forge"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
+            required_limits: limits,
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
@@ -48,24 +49,41 @@ impl Gpu {
     }
 
     pub fn storage_buffer_bytes(&self, bytes: &[u8], label: &str) -> wgpu::Buffer {
-        use wgpu::util::DeviceExt;
-        self.device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            })
+        let size = ((bytes.len() as u64) + 3) & !3;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        {
+            let mut view = buffer.slice(..).get_mapped_range_mut().expect("map at creation");
+            let mut padded = bytes.to_vec();
+            padded.resize(size as usize, 0);
+            view.copy_from_slice(&padded);
+        }
+        buffer.unmap();
+        buffer
     }
 
     /// Upload data as a uniform buffer.
     pub fn uniform_buffer<T: bytemuck::Pod>(&self, data: &[T], label: &str) -> wgpu::Buffer {
+        self.uniform_bytes(bytemuck::cast_slice(data), label)
+    }
+
+    /// Upload raw bytes as a uniform buffer (padded to 4-byte alignment).
+    pub fn uniform_bytes(&self, data: &[u8], label: &str) -> wgpu::Buffer {
         use wgpu::util::DeviceExt;
+        let mut d = data.to_vec();
+        while d.len() % 4 != 0 {
+            d.push(0);
+        }
         self.device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
-                contents: bytemuck::cast_slice(data),
+                contents: &d,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             })
     }

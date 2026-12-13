@@ -8,17 +8,26 @@ struct Params {
     row_bytes: u32,
     block_size: u32,
     block_bytes: u32,
-    ty: u32,
     gx: u32,
-    _pad: u32,
+    _pad0: u32,
+    _pad1: u32,
 };
+
+// Baked in per quantization type when the pipeline is created, so the type
+// switch below is specialized away by the shader compiler.
+override ty_id: u32 = 0u;
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> w: array<u32>;
 @group(0) @binding(2) var<storage, read> x: array<f32>;
 @group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<storage, read> bias: array<f32>;
 
-var<workgroup> red: array<f32, 256>;
+// 1 = add bias[row] to the result, 1 = accumulate into y instead of overwrite
+override has_bias: u32 = 0u;
+override accumulate: u32 = 0u;
+
+var<workgroup> red: array<f32, 1024>;
 
 fn ld8(byte_off: u32) -> u32 {
     return (w[byte_off / 4u] >> ((byte_off % 4u) * 8u)) & 0xFFu;
@@ -94,9 +103,11 @@ fn q3k_scale(i: u32, sb: u32) -> f32 {
     return f32(byte) - 32.0;
 }
 
+var<private> KVALUES: array<i32, 16> = array<i32, 16>(-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+
 // Decode element `e` (0..block_size) of one block located at byte offset `blk`.
 fn decode(blk: u32, e: u32) -> f32 {
-    let ty = p.ty;
+    let ty = ty_id;
     if (ty == 0u) { // F32
         return bitcast<f32>(ld32(blk + e * 4u));
     }
@@ -110,8 +121,7 @@ fn decode(blk: u32, e: u32) -> f32 {
         let d = f16_to_f32(ld16(blk));
         let q = ld8(blk + 2u + e % 16u);
         let nib = select((q >> 4u) & 0xFu, q & 0xFu, e < 16u);
-        var kv = array<i32, 16>(-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
-        return d * f32(kv[nib]);
+        return d * f32(KVALUES[nib]);
     }
     if (ty == 8u) { // Q8_0
         let d = f16_to_f32(ld16(blk));
@@ -220,15 +230,20 @@ fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let row = wid.x + wid.y * p.gx;
-    if (row >= p.n_out) {
+    // 4 output rows per workgroup: independent accumulator chains hide
+    // memory latency and the reduction is shared by all four.
+    let row0 = (wid.x + wid.y * p.gx) * 4u;
+    if (row0 >= p.n_out) {
         return;
     }
     let t = lid.x;
-    let base = row * p.row_bytes;
     let bs = p.block_size;
+    let rb = p.row_bytes;
 
-    var acc = 0.0;
+    var acc0 = 0.0;
+    var acc1 = 0.0;
+    var acc2 = 0.0;
+    var acc3 = 0.0;
     var e = t;
     loop {
         if (e >= p.n_in) {
@@ -236,11 +251,27 @@ fn main(
         }
         let b = e / bs;
         let within = e % bs;
-        acc += decode(base + b * p.block_bytes, within) * x[e];
+        let base = row0 * rb + b * p.block_bytes;
+        let xv = x[e];
+        if (row0 + 0u < p.n_out) {
+            acc0 += decode(base, within) * xv;
+        }
+        if (row0 + 1u < p.n_out) {
+            acc1 += decode(base + rb, within) * xv;
+        }
+        if (row0 + 2u < p.n_out) {
+            acc2 += decode(base + 2u * rb, within) * xv;
+        }
+        if (row0 + 3u < p.n_out) {
+            acc3 += decode(base + 3u * rb, within) * xv;
+        }
         e += 256u;
     }
 
-    red[t] = acc;
+    red[t] = acc0;
+    red[256u + t] = acc1;
+    red[512u + t] = acc2;
+    red[768u + t] = acc3;
     workgroupBarrier();
     var s = 128u;
     loop {
@@ -249,11 +280,36 @@ fn main(
         }
         if (t < s) {
             red[t] = red[t] + red[t + s];
+            red[256u + t] = red[256u + t] + red[256u + t + s];
+            red[512u + t] = red[512u + t] + red[512u + t + s];
+            red[768u + t] = red[768u + t] + red[768u + t + s];
         }
         workgroupBarrier();
         s = s >> 1u;
     }
     if (t == 0u) {
-        y[row] = red[0];
+        if (row0 + 0u < p.n_out) {
+            y[row0] = finish(row0, red[0]);
+        }
+        if (row0 + 1u < p.n_out) {
+            y[row0 + 1u] = finish(row0 + 1u, red[256]);
+        }
+        if (row0 + 2u < p.n_out) {
+            y[row0 + 2u] = finish(row0 + 2u, red[512]);
+        }
+        if (row0 + 3u < p.n_out) {
+            y[row0 + 3u] = finish(row0 + 3u, red[768]);
+        }
     }
+}
+
+fn finish(row: u32, acc: f32) -> f32 {
+    var v = acc;
+    if (has_bias != 0u) {
+        v = v + bias[row];
+    }
+    if (accumulate != 0u) {
+        v = v + y[row];
+    }
+    return v;
 }

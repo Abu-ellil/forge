@@ -8,6 +8,8 @@ use forge_core::gguf::{Gguf, MetaValue};
 use forge_core::tokenizer::Tokenizer;
 use forge_cpu::sampler::{sample, Rng};
 use forge_cpu::Engine;
+use forge_vk::context::Gpu;
+use forge_vk::gpu_model::GpuModel;
 
 struct Args {
     command: String,
@@ -19,6 +21,8 @@ struct Args {
     top_p: f32,
     seed: u64,
     ctx: Option<usize>,
+    gpu: bool,
+    n_gpu_layers: usize,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -32,6 +36,8 @@ fn parse_args() -> Result<Args, String> {
         top_p: 0.95,
         seed: 0x5eed,
         ctx: None,
+        gpu: false,
+        n_gpu_layers: 0,
     };
     let mut it = std::env::args().skip(1).peekable();
     if let Some(first) = it.peek().cloned() {
@@ -52,6 +58,11 @@ fn parse_args() -> Result<Args, String> {
             "--top-p" => a.top_p = val()?.parse().map_err(|e| format!("{e}"))?,
             "-c" | "--ctx" => a.ctx = Some(val()?.parse().map_err(|e| format!("{e}"))?),
             "--seed" => a.seed = val()?.parse().map_err(|e| format!("{e}"))?,
+            "--gpu" => a.gpu = true,
+            "-ngl" | "--n-gpu-layers" => {
+                a.n_gpu_layers = val()?.parse().map_err(|e| format!("{e}"))?;
+                a.gpu = true;
+            }
             "-h" | "--help" => {
                 print_help();
                 std::process::exit(0);
@@ -81,7 +92,9 @@ options:
       --top-k <k>      top-k sampling (default 40)
       --top-p <p>      nucleus sampling (default 0.95)
   -c, --ctx <n>        context length override
-      --seed <n>       rng seed"
+      --seed <n>       rng seed
+      --gpu            run the model on the Vulkan GPU
+  -ngl, --n-gpu-layers <n>  layers to offload (implies --gpu)"
     );
 }
 
@@ -138,97 +151,142 @@ fn real_main() -> Result<(), String> {
             Ok(())
         }
         "tok" => {
-            let prompt = args.prompt.unwrap_or_default();
+            let prompt = args.prompt.clone().unwrap_or_default();
             let ids = tok.encode(&prompt);
             println!("{ids:?}");
             println!("{:?}", tok.decode_str(&ids));
             Ok(())
         }
         "run" => {
-            let prompt = args.prompt.unwrap_or_default();
-            let mut engine = Engine::new(&g).map_err(|e| e.to_string())?;
-            if let Some(c) = args.ctx {
-                engine.cfg.n_ctx = c.min(engine.cfg.n_ctx);
-            }
-            eprintln!(
-                "arch {} layers {} embd {} heads {} kv-heads {} ff {} ctx {}",
-                engine.cfg.arch,
-                engine.cfg.n_layer,
-                engine.cfg.n_embd,
-                engine.cfg.n_head,
-                engine.cfg.n_head_kv,
-                engine.cfg.n_ff,
-                engine.cfg.n_ctx
-            );
-
+            let prompt = args.prompt.clone().unwrap_or_default();
             let prompt_ids = tok.encode(&prompt);
             print!("{prompt}");
             std::io::stdout().flush().ok();
 
-            let mut rng = Rng::new(args.seed);
-            let mut logits = Vec::new();
-            let t0 = Instant::now();
-            let mut n_generated = 0usize;
-            let mut pending: Vec<u8> = Vec::new();
-
-            for (i, &id) in prompt_ids.iter().enumerate() {
-                logits = engine.forward(id).map_err(|e| e.to_string())?;
-                if i + 1 == prompt_ids.len() {
-                    break;
-                }
-            }
-            if prompt_ids.is_empty() {
-                let start = tok.bos.unwrap_or(0);
-                logits = engine.forward(start).map_err(|e| e.to_string())?;
-            }
-
-            for _ in 0..args.n_predict {
-                if std::env::var("FORGE_DEBUG").is_ok() {
-                    let mut idx: Vec<usize> = (0..logits.len()).collect();
-                    idx.sort_by(|&a, &b| {
-                        logits[b].partial_cmp(&logits[a]).unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    for &i in idx.iter().take(5) {
-                        eprintln!("  top: id {i} {:?} logit {:.6}", tok.decode(&[i as u32]), logits[i]);
-                    }
-                }
-                let next = sample(
-                    &logits,
-                    args.temperature,
-                    args.top_k,
-                    args.top_p,
-                    &mut rng,
+            if args.gpu {
+                let ctx = args.ctx.unwrap_or(4096);
+                let gpu = Gpu::new()?;
+                eprintln!("gpu: {} ({:?})", gpu.info.name, gpu.info.backend);
+                let mut eng =
+                    GpuModel::new(gpu, &g, ctx).map_err(|e| e.to_string())?;
+                eprintln!(
+                    "arch {} layers {} embd {} heads {} kv-heads {} ff {} ctx {}",
+                    eng.cfg.arch,
+                    eng.cfg.n_layer,
+                    eng.cfg.n_embd,
+                    eng.cfg.n_head,
+                    eng.cfg.n_head_kv,
+                    eng.cfg.n_ff,
+                    eng.max_ctx
                 );
-                if Some(next) == tok.eos {
-                    break;
+                generate(&mut eng, &prompt_ids, &tok, &args)
+            } else {
+                let mut eng = Engine::new(&g).map_err(|e| e.to_string())?;
+                if let Some(c) = args.ctx {
+                    eng.cfg.n_ctx = c.min(eng.cfg.n_ctx);
                 }
-                if std::env::var("FORGE_DEBUG").is_ok() {
-                    eprintln!("id {next} -> {:?}", tok.decode(&[next]));
-                }
-                pending.extend_from_slice(&tok.decode(&[next]));
-                print_utf8(&mut pending);
-                std::io::stdout().flush().ok();
-                n_generated += 1;
-                logits = match engine.forward(next) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        eprintln!("\n{e}");
-                        break;
-                    }
-                };
+                eprintln!(
+                    "arch {} layers {} embd {} heads {} kv-heads {} ff {} ctx {}",
+                    eng.cfg.arch,
+                    eng.cfg.n_layer,
+                    eng.cfg.n_embd,
+                    eng.cfg.n_head,
+                    eng.cfg.n_head_kv,
+                    eng.cfg.n_ff,
+                    eng.cfg.n_ctx
+                );
+                generate(&mut eng, &prompt_ids, &tok, &args)
             }
-            println!();
-            let dt = t0.elapsed().as_secs_f32();
-            eprintln!(
-                "\n{} tokens in {:.2}s = {:.2} tok/s",
-                n_generated,
-                dt,
-                n_generated as f32 / dt.max(1e-6)
-            );
-            Ok(())
         }
         other => Err(format!("unknown command {other}")),
     }
+}
+
+trait Forward {
+    fn step(&mut self, token: u32) -> Result<Vec<f32>, String>;
+}
+
+impl Forward for Engine<'_> {
+    fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        self.forward(token).map_err(|e| e.to_string())
+    }
+}
+
+impl Forward for GpuModel<'_> {
+    fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        self.forward(token).map_err(|e| e.to_string())
+    }
+}
+
+fn generate<F: Forward>(
+    engine: &mut F,
+    prompt_ids: &[u32],
+    tok: &Tokenizer,
+    args: &Args,
+) -> Result<(), String> {
+    let mut rng = Rng::new(args.seed);
+    let mut pending: Vec<u8> = Vec::new();
+
+    let t_prompt = Instant::now();
+    let mut logits = Vec::new();
+    for (i, &id) in prompt_ids.iter().enumerate() {
+        logits = engine.step(id)?;
+        if i + 1 == prompt_ids.len() {
+            break;
+        }
+    }
+    if prompt_ids.is_empty() {
+        logits = engine.step(tok.bos.unwrap_or(0))?;
+    }
+    let prompt_time = t_prompt.elapsed();
+    let n_prompt = prompt_ids.len().max(1);
+
+    let t0 = Instant::now();
+    let mut n_generated = 0usize;
+    for _ in 0..args.n_predict {
+        if std::env::var("FORGE_DEBUG").is_ok() {
+            let mut idx: Vec<usize> = (0..logits.len()).collect();
+            idx.sort_by(|&a, &b| {
+                logits[b]
+                    .partial_cmp(&logits[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for &i in idx.iter().take(5) {
+                eprintln!(
+                    "  top: id {i} {:?} logit {:.6}",
+                    tok.decode(&[i as u32]),
+                    logits[i]
+                );
+            }
+        }
+        let next = sample(&logits, args.temperature, args.top_k, args.top_p, &mut rng);
+        if Some(next) == tok.eos {
+            break;
+        }
+        pending.extend_from_slice(&tok.decode(&[next]));
+        print_utf8(&mut pending);
+        std::io::stdout().flush().ok();
+        n_generated += 1;
+        logits = match engine.step(next) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("\n{e}");
+                break;
+            }
+        };
+    }
+    println!();
+    let dt = t0.elapsed().as_secs_f32();
+    eprintln!(
+        "\nprompt: {} tokens in {:.2?} ({:.1} tok/s) | generate: {} tokens in {:.2}s = {:.2} tok/s",
+        n_prompt,
+        prompt_time,
+        n_prompt as f32 / prompt_time.as_secs_f32().max(1e-6),
+        n_generated,
+        dt,
+        n_generated as f32 / dt.max(1e-6)
+    );
+    Ok(())
 }
 
 /// Print as much valid UTF-8 as possible, keeping incomplete sequences.
