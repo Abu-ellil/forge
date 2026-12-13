@@ -45,8 +45,8 @@ RX 6600 XT on Windows).
 | model | backend | generation |
 |---|---|---|
 | Qwen2.5-0.5B Q2_K | CPU reference | ~1.6 tok/s |
-| Qwen2.5-0.5B Q2_K | Vulkan | ~41 tok/s |
-| Qwen2.5-Coder-7B Q4_K_M | Vulkan | ~6 tok/s |
+| Qwen2.5-0.5B Q2_K | Vulkan | ~42 tok/s |
+| Qwen2.5-Coder-7B Q4_K_M | Vulkan | ~10.6 tok/s |
 
 llama.cpp on the same GPU reaches ~336 tok/s on the 0.5B model, so kernel
 and pass-overhead optimization is the main open work.
