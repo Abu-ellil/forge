@@ -277,6 +277,15 @@ impl<'a> GpuModel<'a> {
 
     /// Run one token; returns the vocabulary logits.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.run_token(token, true)
+    }
+
+    /// Run one token without reading the logits back (prompt processing).
+    pub fn forward_no_logits(&mut self, token: u32) -> Result<()> {
+        self.run_token(token, false).map(|_| ())
+    }
+
+    fn run_token(&mut self, token: u32, read_logits: bool) -> Result<Vec<f32>> {
         let pos = self.pos;
         if pos >= self.max_ctx {
             return Err(Error::Format("context length exceeded".into()));
@@ -285,6 +294,9 @@ impl<'a> GpuModel<'a> {
         let _ = sub;
         self.pos += 1;
 
+        if !read_logits {
+            return Ok(Vec::new());
+        }
         let raw = self.gpu.read_buffer(&self.logits, (self.cfg.n_vocab * 4) as u64);
         Ok(raw
             .chunks_exact(4)

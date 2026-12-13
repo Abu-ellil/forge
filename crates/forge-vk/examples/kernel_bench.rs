@@ -92,6 +92,34 @@ fn bench(gpu: &Gpu, ty: GgmlType, n_in: u32, n_out: u32, iters: u32) {
             },
         ],
     );
+    // C: one pass per dispatch but a single submit at the end (engine-like)
+    let t = Instant::now();
+    {
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        for _ in 0..iters {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&mv.kernel.pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            let gx = n_out.div_ceil(4).min(65535);
+            let gy = n_out.div_ceil(4).div_ceil(gx);
+            pass.dispatch_workgroups(gx, gy, 1);
+        }
+        gpu.queue.submit(Some(enc.finish()));
+    }
+    wait(gpu);
+    let dt = t.elapsed().as_secs_f32();
+    println!(
+        "{:<6} {n_out}x{n_in}: C {:.3} ms/dispatch, {:.0} MiB/s (separate passes, one submit)",
+        ty.name(),
+        dt * 1000.0 / iters as f32,
+        (w_bytes * iters as usize) as f32 / dt / 1048576.0
+    );
+
     let t = Instant::now();
     {
         let mut enc = gpu

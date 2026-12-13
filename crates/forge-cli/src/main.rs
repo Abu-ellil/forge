@@ -204,17 +204,25 @@ fn real_main() -> Result<(), String> {
 
 trait Forward {
     fn step(&mut self, token: u32) -> Result<Vec<f32>, String>;
+    /// Process a token whose logits are not needed.
+    fn step_quiet(&mut self, token: u32) -> Result<(), String>;
 }
 
 impl Forward for Engine<'_> {
     fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
         self.forward(token).map_err(|e| e.to_string())
     }
+    fn step_quiet(&mut self, token: u32) -> Result<(), String> {
+        self.forward(token).map(|_| ()).map_err(|e| e.to_string())
+    }
 }
 
 impl Forward for GpuModel<'_> {
     fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
         self.forward(token).map_err(|e| e.to_string())
+    }
+    fn step_quiet(&mut self, token: u32) -> Result<(), String> {
+        self.forward_no_logits(token).map_err(|e| e.to_string())
     }
 }
 
@@ -230,9 +238,10 @@ fn generate<F: Forward>(
     let t_prompt = Instant::now();
     let mut logits = Vec::new();
     for (i, &id) in prompt_ids.iter().enumerate() {
-        logits = engine.step(id)?;
         if i + 1 == prompt_ids.len() {
-            break;
+            logits = engine.step(id)?;
+        } else {
+            engine.step_quiet(id)?;
         }
     }
     if prompt_ids.is_empty() {

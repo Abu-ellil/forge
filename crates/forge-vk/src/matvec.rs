@@ -14,8 +14,8 @@ struct Params {
     block_size: u32,
     block_bytes: u32,
     gx: u32,
-    _pad0: u32,
-    _pad1: u32,
+    rows_per_wg: u32,
+    tpr: u32,
 }
 
 /// A matvec pipeline specialized for one quantization type and one
@@ -37,14 +37,12 @@ impl Matvec {
         if accumulate {
             consts.push(("accumulate", 1.0));
         }
+        let src = match ty {
+            GgmlType::Q4K | GgmlType::Q6K => include_str!("../shaders/matvec_fast.wgsl"),
+            _ => include_str!("../shaders/matvec_generic.wgsl"),
+        };
         Some(Matvec {
-            kernel: Kernel::new_with_constants(
-                gpu,
-                "matvec_generic",
-                include_str!("../shaders/matvec_generic.wgsl"),
-                "main",
-                &consts,
-            ),
+            kernel: Kernel::new_with_constants(gpu, "matvec", src, "main", &consts),
             ty,
         })
     }
@@ -66,7 +64,15 @@ impl Matvec {
         n_out: u32,
     ) {
         let row_bytes = self.ty.nbytes(n_in as usize) as u32;
-        let n_wg = n_out.div_ceil(4);
+        let fast = matches!(self.ty, GgmlType::Q4K | GgmlType::Q6K);
+        let (tpr, rows_per_wg) = if fast {
+            let chunks = (n_in as usize).div_ceil(32);
+            let tpr = chunks.next_power_of_two().min(256).max(1) as u32;
+            (tpr, 256 / tpr)
+        } else {
+            (256, 4)
+        };
+        let n_wg = n_out.div_ceil(rows_per_wg);
         let gx = n_wg.min(65535);
         let gy = n_wg.div_ceil(gx);
         let params = Params {
@@ -76,8 +82,8 @@ impl Matvec {
             block_size: self.ty.block_size() as u32,
             block_bytes: self.ty.block_bytes() as u32,
             gx,
-            _pad0: 0,
-            _pad1: 0,
+            rows_per_wg,
+            tpr,
         };
         self.kernel.encode(
             rec,
