@@ -88,7 +88,7 @@ fn pad4(mut v: Vec<u8>) -> Vec<u8> {
 }
 
 impl<'a> GpuModel<'a> {
-    pub fn new(gpu: Gpu, g: &'a Gguf, max_ctx: usize) -> Result<GpuModel<'a>> {
+    pub fn new(gpu: Gpu, g: &'a Gguf, max_ctx: usize, n_gpu_layers: usize) -> Result<GpuModel<'a>> {
         let cfg = Config::from_gguf(g)?;
         let max_ctx = max_ctx.min(cfg.n_ctx).min(MAX_CTX_GPU);
         let tm = TensorMap::new(g);
@@ -143,7 +143,7 @@ impl<'a> GpuModel<'a> {
         };
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
-        for l in 0..cfg.n_layer {
+        for l in 0..cfg.n_layer.min(n_gpu_layers) {
             let p = |s: &str| format!("blk.{l}.{s}");
             let q_w = upload(&p("attn_q.weight"))?;
             let k_w = upload(&p("attn_k.weight"))?;
@@ -193,15 +193,21 @@ impl<'a> GpuModel<'a> {
             });
         }
 
+        let full_gpu = n_gpu_layers >= cfg.n_layer;
         let output_norm = upload("output_norm.weight")?;
-        let has_output = tm.get("output.weight").is_some();
-        let output = if has_output {
+        let has_output = full_gpu && tm.get("output.weight").is_some();
+        let output = if !full_gpu {
+            // the output projection runs on the CPU in split mode
+            gpu.empty_buffer(4, "unused_output")
+        } else if has_output {
             upload("output.weight")?
         } else {
             // tied embeddings: reuse the embedding matrix
             gpu.storage_buffer_bytes(&pad4(g.tensor_data(tm.require("token_embd.weight")?).to_vec()), "tied_output")
         };
-        let output_ty = if has_output {
+        let output_ty = if !full_gpu {
+            GgmlType::F32
+        } else if has_output {
             ty_of("output.weight")?
         } else {
             ty_of("token_embd.weight")?
@@ -306,7 +312,7 @@ impl<'a> GpuModel<'a> {
         for (ci, chunk) in tokens.chunks(batch).enumerate() {
             let base = self.pos;
             let last_chunk = (ci + 1) * batch >= n;
-            self.encode_batch(chunk, base, last_chunk && want_logits)?;
+            self.encode_batch(chunk.len(), base, 0..self.layers.len(), Some(chunk), last_chunk && want_logits)?;
             self.pos += chunk.len();
             if last_chunk && want_logits {
                 let raw = self
@@ -321,33 +327,61 @@ impl<'a> GpuModel<'a> {
         Ok(last)
     }
 
+    /// Run the first `n_layers` GPU layers starting from an activation
+    /// vector produced on the CPU; returns the activation after those layers.
+    pub fn forward_layers_from_cpu(
+        &mut self,
+        x: &[f32],
+        base_pos: usize,
+        n_layers: usize,
+    ) -> Result<Vec<f32>> {
+        let n_embd = self.cfg.n_embd;
+        self.gpu
+            .queue
+            .write_buffer(&self.x, 0, bytemuck::cast_slice(x));
+        self.encode_batch(1, base_pos, 0..n_layers, None, false)?;
+        let raw = self.gpu.read_buffer(&self.x, (n_embd * 4) as u64);
+        Ok(raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect())
+    }
+
     /// Encode all operations for a batch of tokens. Tokens of the batch are
     /// independent for every matvec, so their dispatches share compute passes
     /// and pipeline on the GPU.
-    fn encode_batch(&self, tokens: &[u32], base_pos: usize, want_logits: bool) -> Result<()> {
+    fn encode_batch(
+        &self,
+        nb: usize,
+        base_pos: usize,
+        layers: std::ops::Range<usize>,
+        embed: Option<&[u32]>,
+        want_logits: bool,
+    ) -> Result<()> {
         let cfg = &self.cfg;
         let hd = cfg.head_dim;
         let kv_dim = cfg.kv_dim();
         let n_embd = cfg.n_embd;
         let n_ff = cfg.n_ff;
-        let nb = tokens.len();
         let xdim = cfg.n_head * hd;
         let xo = |m: usize, width: usize| (m * width * 4) as u64;
 
         // embedding rows: one dequantized row per token (cheap, on the CPU)
-        let ti = self.tm.require("token_embd.weight")?;
-        let row_bytes = ti.ty.nbytes(n_embd);
-        let data = self.g.tensor_data(ti);
-        let mut emb = vec![0f32; n_embd];
-        for (m, &token) in tokens.iter().enumerate() {
-            let start = token as usize * row_bytes;
-            if start + row_bytes > data.len() {
-                return Err(Error::Format(format!("token {token} out of range")));
+        if let Some(tokens) = embed {
+            let ti = self.tm.require("token_embd.weight")?;
+            let row_bytes = ti.ty.nbytes(n_embd);
+            let data = self.g.tensor_data(ti);
+            let mut emb = vec![0f32; n_embd];
+            for (m, &token) in tokens.iter().enumerate() {
+                let start = token as usize * row_bytes;
+                if start + row_bytes > data.len() {
+                    return Err(Error::Format(format!("token {token} out of range")));
+                }
+                dequantize(ti.ty, &data[start..start + row_bytes], &mut emb)?;
+                self.gpu
+                    .queue
+                    .write_buffer(&self.x, xo(m, n_embd), bytemuck::cast_slice(&emb));
             }
-            dequantize(ti.ty, &data[start..start + row_bytes], &mut emb)?;
-            self.gpu
-                .queue
-                .write_buffer(&self.x, xo(m, n_embd), bytemuck::cast_slice(&emb));
         }
 
         #[repr(C)]
@@ -392,7 +426,7 @@ impl<'a> GpuModel<'a> {
 
         let mut rec = Recorder::new(&self.gpu);
 
-        for layer in self.layers.iter() {
+        for layer in self.layers[layers].iter() {
             let q_bias = layer.q_b.as_ref().unwrap_or(&self.dummy_bias);
             let k_bias = layer.k_b.as_ref().unwrap_or(&self.dummy_bias);
             let v_bias = layer.v_b.as_ref().unwrap_or(&self.dummy_bias);

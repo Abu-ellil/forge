@@ -35,7 +35,7 @@ fn gpu_logits_match_cpu() {
 
     let gpu = Gpu::new().expect("gpu");
     eprintln!("adapter: {} ({:?})", gpu.info.name, gpu.info.backend);
-    let mut gm = GpuModel::new(gpu, &g, 4096).unwrap();
+    let mut gm = GpuModel::new(gpu, &g, 4096, usize::MAX).unwrap();
     // batched prefill must match sequential decoding
     let gpu_logits = gm.prefill(&prompt).unwrap();
 

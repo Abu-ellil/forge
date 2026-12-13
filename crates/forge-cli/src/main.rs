@@ -165,21 +165,53 @@ fn real_main() -> Result<(), String> {
 
             if args.gpu {
                 let ctx = args.ctx.unwrap_or(4096);
+                let total_layers = forge_core::model::Config::from_gguf(&g)
+                    .map_err(|e| e.to_string())?
+                    .n_layer;
+                let ngl = if args.n_gpu_layers == 0 {
+                    total_layers
+                } else {
+                    args.n_gpu_layers.min(total_layers)
+                };
                 let gpu = Gpu::new()?;
-                eprintln!("gpu: {} ({:?})", gpu.info.name, gpu.info.backend);
-                let mut eng =
-                    GpuModel::new(gpu, &g, ctx).map_err(|e| e.to_string())?;
                 eprintln!(
-                    "arch {} layers {} embd {} heads {} kv-heads {} ff {} ctx {}",
-                    eng.cfg.arch,
-                    eng.cfg.n_layer,
-                    eng.cfg.n_embd,
-                    eng.cfg.n_head,
-                    eng.cfg.n_head_kv,
-                    eng.cfg.n_ff,
-                    eng.max_ctx
+                    "gpu: {} ({:?}) - {ngl}/{total_layers} layers",
+                    gpu.info.name, gpu.info.backend
                 );
-                generate(&mut eng, &prompt_ids, &tok, &args)
+                let gm = GpuModel::new(gpu, &g, ctx, ngl).map_err(|e| e.to_string())?;
+                if ngl == total_layers {
+                    let mut eng = gm;
+                    eprintln!(
+                        "arch {} layers {} embd {} heads {} kv-heads {} ff {} ctx {}",
+                        eng.cfg.arch,
+                        eng.cfg.n_layer,
+                        eng.cfg.n_embd,
+                        eng.cfg.n_head,
+                        eng.cfg.n_head_kv,
+                        eng.cfg.n_ff,
+                        eng.max_ctx
+                    );
+                    generate(&mut eng, &prompt_ids, &tok, &args)
+                } else {
+                    let cpu = Engine::new(&g).map_err(|e| e.to_string())?;
+                    eprintln!(
+                        "arch {} layers {} ({} gpu + {} cpu) embd {} heads {} kv-heads {} ff {}",
+                        cpu.cfg.arch,
+                        cpu.cfg.n_layer,
+                        ngl,
+                        total_layers - ngl,
+                        cpu.cfg.n_embd,
+                        cpu.cfg.n_head,
+                        cpu.cfg.n_head_kv,
+                        cpu.cfg.n_ff,
+                    );
+                    let mut hy = Hybrid {
+                        cpu,
+                        gpu: gm,
+                        ngl,
+                    };
+                    generate(&mut hy, &prompt_ids, &tok, &args)
+                }
             } else {
                 let mut eng = Engine::new(&g).map_err(|e| e.to_string())?;
                 if let Some(c) = args.ctx {
@@ -227,6 +259,41 @@ impl Forward for GpuModel<'_> {
     }
     fn prompt(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         self.prefill(tokens).map_err(|e| e.to_string())
+    }
+}
+
+/// Model split across the GPU (first layers) and the CPU (rest).
+struct Hybrid<'a> {
+    cpu: Engine<'a>,
+    gpu: GpuModel<'a>,
+    ngl: usize,
+}
+
+impl Forward for Hybrid<'_> {
+    fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        let pos = self.cpu.pos;
+        let n_layer = self.cpu.cfg.n_layer;
+        let n_embd = self.cpu.cfg.n_embd;
+        let mut x = vec![0f32; n_embd];
+        self.cpu.embed(token, &mut x).map_err(|e| e.to_string())?;
+        let mut x = self
+            .gpu
+            .forward_layers_from_cpu(&x, pos, self.ngl)
+            .map_err(|e| e.to_string())?;
+        self.cpu
+            .run_layers(&mut x, self.ngl, n_layer, pos)
+            .map_err(|e| e.to_string())?;
+        let logits = self.cpu.final_logits(&x).map_err(|e| e.to_string())?;
+        self.cpu.pos += 1;
+        Ok(logits)
+    }
+
+    fn prompt(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        let mut logits = Vec::new();
+        for &t in tokens {
+            logits = self.step(t)?;
+        }
+        Ok(logits)
     }
 }
 

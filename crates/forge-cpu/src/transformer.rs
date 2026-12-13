@@ -70,7 +70,7 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    fn embed(&self, token: u32, out: &mut [f32]) -> Result<()> {
+    pub fn embed(&self, token: u32, out: &mut [f32]) -> Result<()> {
         let ti = self.tm.require("token_embd.weight")?;
         let n_embd = self.cfg.n_embd;
         let row_bytes = ti.ty.nbytes(n_embd);
@@ -82,19 +82,12 @@ impl<'a> Engine<'a> {
         dequantize(ti.ty, &data[start..start + row_bytes], out)
     }
 
-    /// Run one token through the model, returning vocabulary logits.
-    pub fn forward(&mut self, token: u32) -> Result<Vec<f32>> {
+    /// Run layers `start..end` on the activation vector `x` at position `pos`.
+    pub fn run_layers(&mut self, x: &mut [f32], start: usize, end: usize, pos: usize) -> Result<()> {
         let cfg = &self.cfg;
         let n_embd = cfg.n_embd;
         let hd = cfg.head_dim;
         let kv_dim = cfg.kv_dim();
-        let pos = self.pos;
-        if pos >= cfg.n_ctx {
-            return Err(Error::Format("context length exceeded".into()));
-        }
-
-        let mut x = vec![0f32; n_embd];
-        self.embed(token, &mut x)?;
 
         let mut xb = vec![0f32; n_embd];
         let mut q = vec![0f32; cfg.n_head * hd];
@@ -108,12 +101,12 @@ impl<'a> Engine<'a> {
         let mut scores = vec![0f32; pos + 1];
 
         let groups = cfg.n_head / cfg.n_head_kv;
-        for l in 0..cfg.n_layer {
+        for l in start..end {
             let p = |s: &str| format!("blk.{l}.{s}");
 
             // ---- attention ----
             let norm_w = self.tensor_f32(&p("attn_norm.weight"))?;
-            rms_norm(&x, &norm_w, cfg.rms_eps, &mut xb);
+            rms_norm(x, &norm_w, cfg.rms_eps, &mut xb);
 
             self.mm(&p("attn_q.weight"), &xb, &mut q)?;
             self.maybe_bias(&p("attn_q.bias"), &mut q)?;
@@ -153,11 +146,11 @@ impl<'a> Engine<'a> {
             }
 
             self.mm(&p("attn_output.weight"), &attn, &mut proj)?;
-            add_inplace(&mut x, &proj);
+            add_inplace(x, &proj);
 
             // ---- feed forward ----
             let norm_w = self.tensor_f32(&p("ffn_norm.weight"))?;
-            rms_norm(&x, &norm_w, cfg.rms_eps, &mut xb);
+            rms_norm(x, &norm_w, cfg.rms_eps, &mut xb);
 
             self.mm(&p("ffn_gate.weight"), &xb, &mut gate)?;
             self.mm(&p("ffn_up.weight"), &xb, &mut up)?;
@@ -165,19 +158,36 @@ impl<'a> Engine<'a> {
                 gate[i] = silu(gate[i]) * up[i];
             }
             self.mm(&p("ffn_down.weight"), &gate, &mut down)?;
-            add_inplace(&mut x, &down);
+            add_inplace(x, &down);
         }
+        Ok(())
+    }
 
+    /// Final norm + output projection.
+    pub fn final_logits(&self, x: &[f32]) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let mut xb = vec![0f32; cfg.n_embd];
         let norm_w = self.tensor_f32("output_norm.weight")?;
-        rms_norm(&x, &norm_w, cfg.rms_eps, &mut xb);
-
+        rms_norm(x, &norm_w, cfg.rms_eps, &mut xb);
         let mut logits = vec![0f32; cfg.n_vocab];
         if self.tm.get("output.weight").is_some() {
             self.mm("output.weight", &xb, &mut logits)?;
         } else {
             self.mm("token_embd.weight", &xb, &mut logits)?;
         }
+        Ok(logits)
+    }
 
+    /// Run one token through the model, returning vocabulary logits.
+    pub fn forward(&mut self, token: u32) -> Result<Vec<f32>> {
+        let pos = self.pos;
+        if pos >= self.cfg.n_ctx {
+            return Err(Error::Format("context length exceeded".into()));
+        }
+        let mut x = vec![0f32; self.cfg.n_embd];
+        self.embed(token, &mut x)?;
+        self.run_layers(&mut x, 0, self.cfg.n_layer, pos)?;
+        let logits = self.final_logits(&x)?;
         self.pos += 1;
         Ok(logits)
     }
