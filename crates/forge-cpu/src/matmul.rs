@@ -7,8 +7,10 @@
 
 use forge_core::quant::{dequantize, GgmlType};
 use forge_core::Result;
+use rayon::prelude::*;
 
 /// `y = W * x` where W is `n_out x n_in`, stored row-major quantized as `ty`.
+/// Rows are independent, so they are spread across the thread pool.
 pub fn matvec(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32]) -> Result<()> {
     let n_in = x.len();
     let n_out = y.len();
@@ -24,19 +26,26 @@ pub fn matvec(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32]) -> Result<()> {
         return Err(forge_core::Error::Format("matvec: weight buffer too small".into()));
     }
 
-    let mut buf = vec![0f32; bs];
-    for o in 0..n_out {
-        let row = &w[o * row_bytes..(o + 1) * row_bytes];
-        let mut acc = 0f32;
-        for (bi, blk) in row.chunks_exact(ty.block_bytes()).enumerate() {
-            dequantize(ty, blk, &mut buf)?;
-            let xb = &x[bi * bs..(bi + 1) * bs];
-            for i in 0..bs {
-                acc += buf[i] * xb[i];
-            }
-        }
-        y[o] = acc;
-    }
+    let _ = y
+        .par_iter_mut()
+        .enumerate()
+        .map_init(
+            || vec![0f32; bs],
+            |buf, (o, yo)| -> Result<()> {
+                let row = &w[o * row_bytes..(o + 1) * row_bytes];
+                let mut acc = 0f32;
+                for (bi, blk) in row.chunks_exact(ty.block_bytes()).enumerate() {
+                    dequantize(ty, blk, buf)?;
+                    let xb = &x[bi * bs..(bi + 1) * bs];
+                    for i in 0..bs {
+                        acc += buf[i] * xb[i];
+                    }
+                }
+                *yo = acc;
+                Ok(())
+            },
+        )
+        .try_for_each(|r| r)?;
     Ok(())
 }
 
