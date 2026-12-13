@@ -57,6 +57,18 @@ impl Kernel {
         params: &[u8],
         bufs: &[&wgpu::Buffer],
     ) -> wgpu::BindGroup {
+        let bindings: Vec<wgpu::BufferBinding> =
+            bufs.iter().map(|b| bb(b, 0, None)).collect();
+        self.prepare_bufs(gpu, params, &bindings)
+    }
+
+    /// Like `prepare` but with explicit buffer bindings (offsets/sizes).
+    pub fn prepare_bufs(
+        &self,
+        gpu: &Gpu,
+        params: &[u8],
+        bufs: &[wgpu::BufferBinding<'_>],
+    ) -> wgpu::BindGroup {
         let ubuf = gpu.uniform_bytes(params, "params");
         let mut entries = vec![wgpu::BindGroupEntry {
             binding: 0,
@@ -65,7 +77,7 @@ impl Kernel {
         for (i, b) in bufs.iter().enumerate() {
             entries.push(wgpu::BindGroupEntry {
                 binding: (i + 1) as u32,
-                resource: b.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(b.clone()),
             });
         }
         self.bind(gpu, &entries)
@@ -81,6 +93,15 @@ impl Kernel {
     ) {
         let bg = self.prepare(rec.gpu, params, bufs);
         rec.dispatch(self, &bg, groups);
+    }
+}
+
+/// Shorthand for a buffer binding at `offset` with an optional size.
+pub fn bb(buf: &wgpu::Buffer, offset: u64, size: Option<u64>) -> wgpu::BufferBinding<'_> {
+    wgpu::BufferBinding {
+        buffer: buf,
+        offset,
+        size: size.map(wgpu::BufferSize::new).unwrap_or(None),
     }
 }
 

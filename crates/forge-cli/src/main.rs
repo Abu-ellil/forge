@@ -204,16 +204,20 @@ fn real_main() -> Result<(), String> {
 
 trait Forward {
     fn step(&mut self, token: u32) -> Result<Vec<f32>, String>;
-    /// Process a token whose logits are not needed.
-    fn step_quiet(&mut self, token: u32) -> Result<(), String>;
+    /// Process all but the last token without logits, then the last one.
+    fn prompt(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String>;
 }
 
 impl Forward for Engine<'_> {
     fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
         self.forward(token).map_err(|e| e.to_string())
     }
-    fn step_quiet(&mut self, token: u32) -> Result<(), String> {
-        self.forward(token).map(|_| ()).map_err(|e| e.to_string())
+    fn prompt(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        let mut logits = Vec::new();
+        for &t in tokens {
+            logits = self.forward(t).map_err(|e| e.to_string())?;
+        }
+        Ok(logits)
     }
 }
 
@@ -221,8 +225,8 @@ impl Forward for GpuModel<'_> {
     fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
         self.forward(token).map_err(|e| e.to_string())
     }
-    fn step_quiet(&mut self, token: u32) -> Result<(), String> {
-        self.forward_no_logits(token).map_err(|e| e.to_string())
+    fn prompt(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        self.prefill(tokens).map_err(|e| e.to_string())
     }
 }
 
@@ -236,17 +240,11 @@ fn generate<F: Forward>(
     let mut pending: Vec<u8> = Vec::new();
 
     let t_prompt = Instant::now();
-    let mut logits = Vec::new();
-    for (i, &id) in prompt_ids.iter().enumerate() {
-        if i + 1 == prompt_ids.len() {
-            logits = engine.step(id)?;
-        } else {
-            engine.step_quiet(id)?;
-        }
-    }
-    if prompt_ids.is_empty() {
-        logits = engine.step(tok.bos.unwrap_or(0))?;
-    }
+    let mut logits = if prompt_ids.is_empty() {
+        engine.step(tok.bos.unwrap_or(0))?
+    } else {
+        engine.prompt(&prompt_ids)?
+    };
     let prompt_time = t_prompt.elapsed();
     let n_prompt = prompt_ids.len().max(1);
 

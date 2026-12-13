@@ -11,7 +11,7 @@ use forge_core::quant::{dequantize, GgmlType};
 use forge_core::{Error, Result};
 
 use crate::context::Gpu;
-use crate::kernel::{Kernel, Recorder};
+use crate::kernel::{bb, Kernel, Recorder};
 use crate::matvec::Matvec;
 
 /// The attention shader keeps the score row in workgroup memory.
@@ -56,6 +56,8 @@ pub struct GpuModel<'a> {
     pub tm: TensorMap<'a>,
     pub max_ctx: usize,
     pub pos: usize,
+    /// Tokens processed together during prefill.
+    pub batch: usize,
 
     layers: Vec<Layer>,
     output_norm: wgpu::Buffer,
@@ -69,10 +71,8 @@ pub struct GpuModel<'a> {
     k: wgpu::Buffer,
     v: wgpu::Buffer,
     attn: wgpu::Buffer,
-    proj: wgpu::Buffer,
     gate: wgpu::Buffer,
     up: wgpu::Buffer,
-    down: wgpu::Buffer,
     logits: wgpu::Buffer,
 
     kernels: Kernels,
@@ -223,16 +223,18 @@ impl<'a> GpuModel<'a> {
         };
 
         let q_dim = cfg.n_head * hd;
-        let x = f32buf(&gpu, n_embd, "x");
-        let xb = f32buf(&gpu, n_embd, "xb");
-        let q = f32buf(&gpu, q_dim, "q");
-        let kk = f32buf(&gpu, kv_dim, "k");
-        let vv = f32buf(&gpu, kv_dim, "v");
-        let attn = f32buf(&gpu, q_dim, "attn");
-        let proj = f32buf(&gpu, n_embd, "proj");
-        let gate = f32buf(&gpu, n_ff, "gate");
-        let up = f32buf(&gpu, n_ff, "up");
-        let down = f32buf(&gpu, n_embd, "down");
+        let batch = std::env::var("FORGE_BATCH")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16usize);
+        let x = f32buf(&gpu, n_embd * batch, "x");
+        let xb = f32buf(&gpu, n_embd * batch, "xb");
+        let q = f32buf(&gpu, q_dim * batch, "q");
+        let kk = f32buf(&gpu, kv_dim * batch, "k");
+        let vv = f32buf(&gpu, kv_dim * batch, "v");
+        let attn = f32buf(&gpu, q_dim * batch, "attn");
+        let gate = f32buf(&gpu, n_ff * batch, "gate");
+        let up = f32buf(&gpu, n_ff * batch, "up");
         let logits = f32buf(&gpu, n_vocab, "logits");
         let dummy_bias = gpu.storage_buffer(&vec![0f32; n_embd], "dummy_bias");
 
@@ -243,6 +245,7 @@ impl<'a> GpuModel<'a> {
             tm,
             max_ctx,
             pos: 0,
+            batch,
             layers,
             output_norm,
             output,
@@ -254,10 +257,8 @@ impl<'a> GpuModel<'a> {
             k: kk,
             v: vv,
             attn,
-            proj,
             gate,
             up,
-            down,
             logits,
             kernels,
             matvecs,
@@ -276,237 +277,77 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Run one token; returns the vocabulary logits.
+    /// Run one token; returns the vocabulary logits.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>> {
-        self.run_token(token, true)
+        self.run_batch(&[token], true)
     }
 
-    /// Run one token without reading the logits back (prompt processing).
+    /// Run one token without reading the logits back.
     pub fn forward_no_logits(&mut self, token: u32) -> Result<()> {
-        self.run_token(token, false).map(|_| ())
+        self.run_batch(&[token], false).map(|_| ())
     }
 
-    fn run_token(&mut self, token: u32, read_logits: bool) -> Result<Vec<f32>> {
-        let pos = self.pos;
-        if pos >= self.max_ctx {
-            return Err(Error::Format("context length exceeded".into()));
-        }
-        let sub = self.encode_token(token, pos)?;
-        let _ = sub;
-        self.pos += 1;
+    /// Process a prompt (many tokens) in one go; returns the logits of the
+    /// last token.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.run_batch(tokens, true)
+    }
 
-        if !read_logits {
+    fn run_batch(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
             return Ok(Vec::new());
         }
-        let raw = self.gpu.read_buffer(&self.logits, (self.cfg.n_vocab * 4) as u64);
-        Ok(raw
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect())
+        if self.pos + tokens.len() > self.max_ctx {
+            return Err(Error::Format("context length exceeded".into()));
+        }
+        let n = tokens.len();
+        let mut last = Vec::new();
+        let batch = self.batch;
+        for (ci, chunk) in tokens.chunks(batch).enumerate() {
+            let base = self.pos;
+            let last_chunk = (ci + 1) * batch >= n;
+            self.encode_batch(chunk, base, last_chunk && want_logits)?;
+            self.pos += chunk.len();
+            if last_chunk && want_logits {
+                let raw = self
+                    .gpu
+                    .read_buffer(&self.logits, (self.cfg.n_vocab * 4) as u64);
+                last = raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+            }
+        }
+        Ok(last)
     }
 
-    fn encode_token(&self, token: u32, pos: usize) -> Result<Option<wgpu::SubmissionIndex>> {
+    /// Encode all operations for a batch of tokens. Tokens of the batch are
+    /// independent for every matvec, so their dispatches share compute passes
+    /// and pipeline on the GPU.
+    fn encode_batch(&self, tokens: &[u32], base_pos: usize, want_logits: bool) -> Result<()> {
         let cfg = &self.cfg;
         let hd = cfg.head_dim;
         let kv_dim = cfg.kv_dim();
+        let n_embd = cfg.n_embd;
+        let n_ff = cfg.n_ff;
+        let nb = tokens.len();
+        let xdim = cfg.n_head * hd;
+        let xo = |m: usize, width: usize| (m * width * 4) as u64;
 
-        // embedding row (CPU dequant + upload: a single row, negligible)
+        // embedding rows: one dequantized row per token (cheap, on the CPU)
         let ti = self.tm.require("token_embd.weight")?;
-        let row_bytes = ti.ty.nbytes(cfg.n_embd);
+        let row_bytes = ti.ty.nbytes(n_embd);
         let data = self.g.tensor_data(ti);
-        let start = token as usize * row_bytes;
-        if start + row_bytes > data.len() {
-            return Err(Error::Format(format!("token {token} out of range")));
-        }
-        let mut emb = vec![0f32; cfg.n_embd];
-        dequantize(ti.ty, &data[start..start + row_bytes], &mut emb)?;
-        self.gpu
-            .queue
-            .write_buffer(&self.x, 0, bytemuck::cast_slice(&emb));
-
-        let mut rec = Recorder::new(&self.gpu);
-
-        for (l, layer) in self.layers.iter().enumerate() {
-            let _ = l;
-            // ---- attention ----
-            #[repr(C)]
-            #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-            struct NormP {
-                n: u32,
-                eps: f32,
+        let mut emb = vec![0f32; n_embd];
+        for (m, &token) in tokens.iter().enumerate() {
+            let start = token as usize * row_bytes;
+            if start + row_bytes > data.len() {
+                return Err(Error::Format(format!("token {token} out of range")));
             }
-            self.kernels.rmsnorm.encode(
-                &mut rec,
-                bytemuck::bytes_of(&NormP {
-                    n: cfg.n_embd as u32,
-                    eps: cfg.rms_eps,
-                }),
-                &[&self.x, &layer.attn_norm, &self.xb],
-                (1, 1, 1),
-            );
-
-            let q_bias = layer.q_b.as_ref().unwrap_or(&self.dummy_bias);
-            let k_bias = layer.k_b.as_ref().unwrap_or(&self.dummy_bias);
-            let v_bias = layer.v_b.as_ref().unwrap_or(&self.dummy_bias);
-            let q_bind = self.mv(layer.q_ty, true, false).bind(
-                &self.gpu,
-                &layer.q_w,
-                &self.xb,
-                &self.q,
-                q_bias,
-                cfg.n_embd as u32,
-                (cfg.n_head * hd) as u32,
-            );
-            let k_bind = self.mv(layer.k_ty, true, false).bind(
-                &self.gpu,
-                &layer.k_w,
-                &self.xb,
-                &self.k,
-                k_bias,
-                cfg.n_embd as u32,
-                kv_dim as u32,
-            );
-            let v_bind = self.mv(layer.v_ty, true, false).bind(
-                &self.gpu,
-                &layer.v_w,
-                &self.xb,
-                &self.v,
-                v_bias,
-                cfg.n_embd as u32,
-                kv_dim as u32,
-            );
-            rec.group(|pg| {
-                self.mv(layer.q_ty, true, false).dispatch(pg, &q_bind);
-                self.mv(layer.k_ty, true, false).dispatch(pg, &k_bind);
-                self.mv(layer.v_ty, true, false).dispatch(pg, &v_bind);
-            });
-
-            #[repr(C)]
-            #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-            struct RopeP {
-                n_heads: u32,
-                head_dim: u32,
-                pos: u32,
-                freq_base: f32,
-            }
-            let half = (hd / 2) as u32;
-            let rp_q = RopeP {
-                n_heads: cfg.n_head as u32,
-                head_dim: hd as u32,
-                pos: pos as u32,
-                freq_base: cfg.rope_theta,
-            };
-            let rp_k = RopeP {
-                n_heads: cfg.n_head_kv as u32,
-                ..rp_q
-            };
-            let q_rope =
-                self.kernels
-                    .rope
-                    .prepare(&self.gpu, bytemuck::bytes_of(&rp_q), &[&self.q]);
-            let k_rope =
-                self.kernels
-                    .rope
-                    .prepare(&self.gpu, bytemuck::bytes_of(&rp_k), &[&self.k]);
-            let gq = (cfg.n_head as u32 * half).div_ceil(256);
-            let gk = (cfg.n_head_kv as u32 * half).div_ceil(256);
-            rec.group(|pg| {
-                pg.dispatch(&self.kernels.rope, &q_rope, (gq, 1, 1));
-                pg.dispatch(&self.kernels.rope, &k_rope, (gk, 1, 1));
-            });
-
-            rec.copy(&self.k, 0, &layer.k_cache, (pos * kv_dim * 4) as u64, (kv_dim * 4) as u64);
-            rec.copy(&self.v, 0, &layer.v_cache, (pos * kv_dim * 4) as u64, (kv_dim * 4) as u64);
-
-            #[repr(C)]
-            #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-            struct AttnP {
-                n_head: u32,
-                n_head_kv: u32,
-                head_dim: u32,
-                kv_dim: u32,
-                pos: u32,
-                _pad1: u32,
-                _pad2: u32,
-                _pad3: u32,
-            }
-            self.kernels.attention.encode(
-                &mut rec,
-                bytemuck::bytes_of(&AttnP {
-                    n_head: cfg.n_head as u32,
-                    n_head_kv: cfg.n_head_kv as u32,
-                    head_dim: hd as u32,
-                    kv_dim: kv_dim as u32,
-                    pos: pos as u32,
-                    _pad1: 0,
-                    _pad2: 0,
-                    _pad3: 0,
-                }),
-                &[&self.q, &layer.k_cache, &layer.v_cache, &self.attn],
-                (cfg.n_head as u32, 1, 1),
-            );
-
-            self.mv(layer.o_ty, false, true).encode(
-                &mut rec,
-                &layer.o_w,
-                &self.attn,
-                &self.x,
-                &self.dummy_bias,
-                (cfg.n_head * hd) as u32,
-                cfg.n_embd as u32,
-            );
-
-            // ---- ffn ----
-            self.kernels.rmsnorm.encode(
-                &mut rec,
-                bytemuck::bytes_of(&NormP {
-                    n: cfg.n_embd as u32,
-                    eps: cfg.rms_eps,
-                }),
-                &[&self.x, &layer.ffn_norm, &self.xb],
-                (1, 1, 1),
-            );
-            let gate_bind = self.mv(layer.gate_ty, false, false).bind(
-                &self.gpu,
-                &layer.gate_w,
-                &self.xb,
-                &self.gate,
-                &self.dummy_bias,
-                cfg.n_embd as u32,
-                cfg.n_ff as u32,
-            );
-            let up_bind = self.mv(layer.up_ty, false, false).bind(
-                &self.gpu,
-                &layer.up_w,
-                &self.xb,
-                &self.up,
-                &self.dummy_bias,
-                cfg.n_embd as u32,
-                cfg.n_ff as u32,
-            );
-            rec.group(|pg| {
-                self.mv(layer.gate_ty, false, false).dispatch(pg, &gate_bind);
-                self.mv(layer.up_ty, false, false).dispatch(pg, &up_bind);
-            });
-            #[repr(C)]
-            #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-            struct N {
-                n: u32,
-            }
-            self.kernels.silu_mul.encode(
-                &mut rec,
-                bytemuck::bytes_of(&N { n: cfg.n_ff as u32 }),
-                &[&self.gate, &self.up],
-                ((cfg.n_ff as u32).div_ceil(256), 1, 1),
-            );
-            self.mv(layer.down_ty, false, true).encode(
-                &mut rec,
-                &layer.down_w,
-                &self.gate,
-                &self.x,
-                &self.dummy_bias,
-                cfg.n_ff as u32,
-                cfg.n_embd as u32,
-            );
+            dequantize(ti.ty, &data[start..start + row_bytes], &mut emb)?;
+            self.gpu
+                .queue
+                .write_buffer(&self.x, xo(m, n_embd), bytemuck::cast_slice(&emb));
         }
 
         #[repr(C)]
@@ -515,26 +356,295 @@ impl<'a> GpuModel<'a> {
             n: u32,
             eps: f32,
         }
-        self.kernels.rmsnorm.encode(
-            &mut rec,
-            bytemuck::bytes_of(&NormP {
-                n: cfg.n_embd as u32,
-                eps: cfg.rms_eps,
-            }),
-            &[&self.x, &self.output_norm, &self.xb],
-            (1, 1, 1),
-        );
-        self.mv(self.output_ty, false, false).encode(
-            &mut rec,
-            &self.output,
-            &self.xb,
-            &self.logits,
-            &self.dummy_bias,
-            cfg.n_embd as u32,
-            cfg.n_vocab as u32,
-        );
+        #[repr(C)]
+        #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+        struct RopeP {
+            n_heads: u32,
+            head_dim: u32,
+            pos: u32,
+            freq_base: f32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+        struct AttnP {
+            n_head: u32,
+            n_head_kv: u32,
+            head_dim: u32,
+            kv_dim: u32,
+            pos: u32,
+            _pad1: u32,
+            _pad2: u32,
+            _pad3: u32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+        struct N {
+            n: u32,
+        }
 
-        Ok(rec.submit())
+        let norm_params = NormP {
+            n: n_embd as u32,
+            eps: cfg.rms_eps,
+        };
+        let half = (hd / 2) as u32;
+        let gq = (cfg.n_head as u32 * half).div_ceil(256);
+        let gk = (cfg.n_head_kv as u32 * half).div_ceil(256);
+
+        let mut rec = Recorder::new(&self.gpu);
+
+        for layer in self.layers.iter() {
+            let q_bias = layer.q_b.as_ref().unwrap_or(&self.dummy_bias);
+            let k_bias = layer.k_b.as_ref().unwrap_or(&self.dummy_bias);
+            let v_bias = layer.v_b.as_ref().unwrap_or(&self.dummy_bias);
+
+            // ---- attention norm (all tokens) ----
+            rec.group(|pg| {
+                for m in 0..nb {
+                    let bg = self.kernels.rmsnorm.prepare_bufs(
+                        &self.gpu,
+                        bytemuck::bytes_of(&norm_params),
+                        &[
+                            bb(&self.x, xo(m, n_embd), None),
+                            bb(&layer.attn_norm, 0, None),
+                            bb(&self.xb, xo(m, n_embd), None),
+                        ],
+                    );
+                    pg.dispatch(&self.kernels.rmsnorm, &bg, (1, 1, 1));
+                }
+            });
+
+            // ---- qkv (all tokens, 3*nb dispatches pipelined) ----
+            rec.group(|pg| {
+                for m in 0..nb {
+                    self.mv(layer.q_ty, true, false).dispatch(
+                        pg,
+                        &self.mv_bind(
+                            layer.q_ty, true, false, &layer.q_w,
+                            &self.xb, xo(m, n_embd), &self.q, xo(m, xdim),
+                            q_bias, n_embd as u32, xdim as u32,
+                        ),
+                    );
+                    self.mv(layer.k_ty, true, false).dispatch(
+                        pg,
+                        &self.mv_bind(
+                            layer.k_ty, true, false, &layer.k_w,
+                            &self.xb, xo(m, n_embd), &self.k, xo(m, kv_dim),
+                            k_bias, n_embd as u32, kv_dim as u32,
+                        ),
+                    );
+                    self.mv(layer.v_ty, true, false).dispatch(
+                        pg,
+                        &self.mv_bind(
+                            layer.v_ty, true, false, &layer.v_w,
+                            &self.xb, xo(m, n_embd), &self.v, xo(m, kv_dim),
+                            v_bias, n_embd as u32, kv_dim as u32,
+                        ),
+                    );
+                }
+            });
+
+            // ---- rope (all tokens) ----
+            rec.group(|pg| {
+                for m in 0..nb {
+                    let pos = (base_pos + m) as u32;
+                    let rp_q = RopeP {
+                        n_heads: cfg.n_head as u32,
+                        head_dim: hd as u32,
+                        pos,
+                        freq_base: cfg.rope_theta,
+                    };
+                    let rp_k = RopeP {
+                        n_heads: cfg.n_head_kv as u32,
+                        ..rp_q
+                    };
+                    let bq = self.kernels.rope.prepare_bufs(
+                        &self.gpu,
+                        bytemuck::bytes_of(&rp_q),
+                        &[bb(&self.q, xo(m, xdim), None)],
+                    );
+                    let bk = self.kernels.rope.prepare_bufs(
+                        &self.gpu,
+                        bytemuck::bytes_of(&rp_k),
+                        &[bb(&self.k, xo(m, kv_dim), None)],
+                    );
+                    pg.dispatch(&self.kernels.rope, &bq, (gq, 1, 1));
+                    pg.dispatch(&self.kernels.rope, &bk, (gk, 1, 1));
+                }
+            });
+
+            // ---- KV cache ----
+            for m in 0..nb {
+                let off = ((base_pos + m) * kv_dim * 4) as u64;
+                let sz = (kv_dim * 4) as u64;
+                rec.copy(&self.k, xo(m, kv_dim), &layer.k_cache, off, sz);
+                rec.copy(&self.v, xo(m, kv_dim), &layer.v_cache, off, sz);
+            }
+
+            // ---- attention (all tokens) ----
+            rec.group(|pg| {
+                for m in 0..nb {
+                    let ap = AttnP {
+                        n_head: cfg.n_head as u32,
+                        n_head_kv: cfg.n_head_kv as u32,
+                        head_dim: hd as u32,
+                        kv_dim: kv_dim as u32,
+                        pos: (base_pos + m) as u32,
+                        _pad1: 0,
+                        _pad2: 0,
+                        _pad3: 0,
+                    };
+                    let bg = self.kernels.attention.prepare_bufs(
+                        &self.gpu,
+                        bytemuck::bytes_of(&ap),
+                        &[
+                            bb(&self.q, xo(m, xdim), None),
+                            bb(&layer.k_cache, 0, None),
+                            bb(&layer.v_cache, 0, None),
+                            bb(&self.attn, xo(m, xdim), None),
+                        ],
+                    );
+                    pg.dispatch(&self.kernels.attention, &bg, (cfg.n_head as u32, 1, 1));
+                }
+            });
+
+            // ---- attention output projection + residual (all tokens) ----
+            rec.group(|pg| {
+                for m in 0..nb {
+                    self.mv(layer.o_ty, false, true).dispatch(
+                        pg,
+                        &self.mv_bind(
+                            layer.o_ty, false, true, &layer.o_w,
+                            &self.attn, xo(m, xdim), &self.x, xo(m, n_embd),
+                            &self.dummy_bias, xdim as u32, n_embd as u32,
+                        ),
+                    );
+                }
+            });
+
+            // ---- ffn norm ----
+            rec.group(|pg| {
+                for m in 0..nb {
+                    let bg = self.kernels.rmsnorm.prepare_bufs(
+                        &self.gpu,
+                        bytemuck::bytes_of(&norm_params),
+                        &[
+                            bb(&self.x, xo(m, n_embd), None),
+                            bb(&layer.ffn_norm, 0, None),
+                            bb(&self.xb, xo(m, n_embd), None),
+                        ],
+                    );
+                    pg.dispatch(&self.kernels.rmsnorm, &bg, (1, 1, 1));
+                }
+            });
+
+            // ---- gate + up ----
+            rec.group(|pg| {
+                for m in 0..nb {
+                    self.mv(layer.gate_ty, false, false).dispatch(
+                        pg,
+                        &self.mv_bind(
+                            layer.gate_ty, false, false, &layer.gate_w,
+                            &self.xb, xo(m, n_embd), &self.gate, xo(m, n_ff),
+                            &self.dummy_bias, n_embd as u32, n_ff as u32,
+                        ),
+                    );
+                    self.mv(layer.up_ty, false, false).dispatch(
+                        pg,
+                        &self.mv_bind(
+                            layer.up_ty, false, false, &layer.up_w,
+                            &self.xb, xo(m, n_embd), &self.up, xo(m, n_ff),
+                            &self.dummy_bias, n_embd as u32, n_ff as u32,
+                        ),
+                    );
+                }
+            });
+
+            // ---- silu * up ----
+            rec.group(|pg| {
+                let np = N { n: n_ff as u32 };
+                for m in 0..nb {
+                    let bg = self.kernels.silu_mul.prepare_bufs(
+                        &self.gpu,
+                        bytemuck::bytes_of(&np),
+                        &[
+                            bb(&self.gate, xo(m, n_ff), None),
+                            bb(&self.up, xo(m, n_ff), None),
+                        ],
+                    );
+                    pg.dispatch(&self.kernels.silu_mul, &bg, ((n_ff as u32).div_ceil(256), 1, 1));
+                }
+            });
+
+            // ---- ffn down + residual ----
+            rec.group(|pg| {
+                for m in 0..nb {
+                    self.mv(layer.down_ty, false, true).dispatch(
+                        pg,
+                        &self.mv_bind(
+                            layer.down_ty, false, true, &layer.down_w,
+                            &self.gate, xo(m, n_ff), &self.x, xo(m, n_embd),
+                            &self.dummy_bias, n_ff as u32, n_embd as u32,
+                        ),
+                    );
+                }
+            });
+        }
+
+        // ---- final norm + output projection (last token only) ----
+        if want_logits {
+            let m = nb - 1;
+            let bg = self.kernels.rmsnorm.prepare_bufs(
+                &self.gpu,
+                bytemuck::bytes_of(&norm_params),
+                &[
+                    bb(&self.x, xo(m, n_embd), None),
+                    bb(&self.output_norm, 0, None),
+                    bb(&self.xb, xo(m, n_embd), None),
+                ],
+            );
+            rec.group(|pg| pg.dispatch(&self.kernels.rmsnorm, &bg, (1, 1, 1)));
+            let b = self.mv(self.output_ty, false, false).bind_at(
+                &self.gpu,
+                &self.output,
+                bb(&self.xb, xo(m, n_embd), None),
+                bb(&self.logits, 0, None),
+                &self.dummy_bias,
+                n_embd as u32,
+                cfg.n_vocab as u32,
+            );
+            rec.group(|pg| {
+                self.mv(self.output_ty, false, false).dispatch(pg, &b);
+            });
+        }
+
+        rec.submit();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mv_bind(
+        &self,
+        ty: GgmlType,
+        bias: bool,
+        acc: bool,
+        w: &wgpu::Buffer,
+        x: &wgpu::Buffer,
+        xo: u64,
+        y: &wgpu::Buffer,
+        yo: u64,
+        bias_buf: &wgpu::Buffer,
+        n_in: u32,
+        n_out: u32,
+    ) -> crate::matvec::MatvecBinding {
+        self.mv(ty, bias, acc).bind_at(
+            &self.gpu,
+            w,
+            bb(x, xo, None),
+            bb(y, yo, None),
+            bias_buf,
+            n_in,
+            n_out,
+        )
     }
 
     /// Number of layers whose weights live on the GPU.

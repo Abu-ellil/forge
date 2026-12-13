@@ -26,6 +26,7 @@ struct Params {
 
 var<workgroup> scores: array<f32, MAX_CTX>;
 var<workgroup> red: array<f32, 256>;
+var<workgroup> vpart: array<f32, 256>;
 
 @compute @workgroup_size(256)
 fn main(
@@ -118,12 +119,28 @@ fn main(
     }
     workgroupBarrier();
 
-    // weighted sum: thread d < hd handles output dim d
-    if (t < hd) {
+    // weighted sum of values: split each output dim across `subs` threads
+    let subs = max(1u, 256u / hd);
+    let dim = t % hd;
+    let sub = t / hd;
+    if (dim < hd && sub < subs) {
         var acc = 0.0;
-        for (var j = 0u; j < n; j = j + 1u) {
-            acc += scores[j] * v_cache[j * p.kv_dim + kvh * hd + t];
+        var j = sub;
+        loop {
+            if (j >= n) {
+                break;
+            }
+            acc += scores[j] * v_cache[j * p.kv_dim + kvh * hd + dim];
+            j += subs;
         }
-        out[h * hd + t] = acc;
+        vpart[sub * hd + dim] = acc;
+    }
+    workgroupBarrier();
+    if (t < hd) {
+        var total = 0.0;
+        for (var s2 = 0u; s2 < subs; s2 = s2 + 1u) {
+            total += vpart[s2 * hd + t];
+        }
+        out[h * hd + t] = total;
     }
 }

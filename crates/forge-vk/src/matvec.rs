@@ -62,6 +62,29 @@ impl Matvec {
         n_in: u32,
         n_out: u32,
     ) -> MatvecBinding {
+        self.bind_at(
+            gpu,
+            w,
+            crate::kernel::bb(x, 0, None),
+            crate::kernel::bb(y, 0, None),
+            bias,
+            n_in,
+            n_out,
+        )
+    }
+
+    /// Like `bind` but the input/output vectors may be slices of larger
+    /// buffers (used by batched prefill).
+    pub fn bind_at(
+        &self,
+        gpu: &Gpu,
+        w: &wgpu::Buffer,
+        x: wgpu::BufferBinding<'_>,
+        y: wgpu::BufferBinding<'_>,
+        bias: &wgpu::Buffer,
+        n_in: u32,
+        n_out: u32,
+    ) -> MatvecBinding {
         let row_bytes = self.ty.nbytes(n_in as usize) as u32;
         let fast = matches!(self.ty, GgmlType::Q4K | GgmlType::Q6K);
         let (tpr, rows_per_wg) = if fast {
@@ -98,11 +121,11 @@ impl Matvec {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: x.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(x),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: y.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(y),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
