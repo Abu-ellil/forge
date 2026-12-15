@@ -178,6 +178,39 @@ impl Gguf {
     }
 
     fn open_shards(paths: &[PathBuf]) -> Result<Gguf> {
+        let mut paths = paths.to_vec();
+        // llama.cpp-style split: shard 2 may ship under a different name
+        // (e.g. Qwen4's shared `*-ngram-Q8_0.gguf`). Resolve it locally
+        // instead of forcing a 20 GB copy.
+        if paths.len() > 1 {
+            for idx in 0..paths.len() {
+                if paths[idx].exists() {
+                    continue;
+                }
+                let Some(name) = paths[idx].file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let stem = name.strip_suffix(".gguf").unwrap_or(name);
+                let Some((_, count_s)) = stem.split_once("-of-") else {
+                    continue;
+                };
+                let dir = paths[idx].parent().unwrap_or(Path::new("."));
+                let candidates: Vec<PathBuf> = std::fs::read_dir(dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.to_str().map_or(false, |s| {
+                            s.contains("ngram") && s.ends_with(".gguf") && s.contains(count_s)
+                        })
+                    })
+                    .collect();
+                if let Some(found) = candidates.first() {
+                    paths[idx] = found.clone();
+                }
+            }
+        }
         let mut shards = Vec::with_capacity(paths.len());
         let mut metadata: Vec<(String, MetaValue)> = Vec::new();
         let mut tensors: Vec<TensorInfo> = Vec::new();

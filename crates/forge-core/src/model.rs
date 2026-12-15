@@ -143,7 +143,10 @@ impl Config {
             .unwrap_or(head_dim);
 
         let n_layer = need_usize("block_count")?;
-        let n_ff = need_usize("feed_forward_length")?;
+        let n_ff = get("feed_forward_length")
+            .and_then(|v| v.as_usize())
+            .or_else(|| get("expert_feed_forward_length").and_then(|v| v.as_usize()))
+            .ok_or_else(|| Error::Format(format!("{arch}.feed_forward_length missing")))?;
 
         let full_attention_interval = get("full_attention_interval")
             .and_then(|v| v.as_usize())

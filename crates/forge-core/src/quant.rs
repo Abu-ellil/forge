@@ -7,6 +7,37 @@
 //! kernels are validated against).
 
 use crate::error::{Error, Result};
+use crate::iq_tables::*;
+
+/// `grid8` returns the 8 quantized bytes stored in a u64 grid entry.
+#[inline]
+fn g8(grid: &[u64], idx: usize) -> [u8; 8] {
+    grid[idx].to_le_bytes()
+}
+
+/// `grid4` returns the 4 quantized bytes stored in a u32 grid entry.
+#[inline]
+fn g4(grid: &[u32], idx: usize) -> [u8; 4] {
+    grid[idx].to_le_bytes()
+}
+
+#[inline]
+fn grid8_signed(grid: &[u64], idx: usize) -> [i8; 8] {
+    let b = g8(grid, idx);
+    [
+        b[0] as i8, b[1] as i8, b[2] as i8, b[3] as i8, b[4] as i8, b[5] as i8, b[6] as i8,
+        b[7] as i8,
+    ]
+}
+
+#[inline]
+fn iq_sign(signs: u8, j: usize) -> f32 {
+    if signs & KMASK_IQ2XS[j] != 0 {
+        -1.0
+    } else {
+        1.0
+    }
+}
 
 /// ggml tensor type ids as stored in GGUF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -564,6 +595,217 @@ pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
                     let q = blk[2 + j];
                     y[j] = d * KVALUES[(q & 0xF) as usize] as f32;
                     y[j + 16] = d * KVALUES[(q >> 4) as usize] as f32;
+                }
+            }
+        }
+        Iq2Xxs => {
+            for (bi, blk) in src.chunks_exact(66).enumerate() {
+                let d = f16_at(blk, 0);
+                let y = &mut dst[bi * 256..bi * 256 + 256];
+                for ib32 in 0..8 {
+                    let a0 = u16::from_le_bytes([blk[2 + 4 * ib32], blk[3 + 4 * ib32]]) as u32;
+                    let a1 = u16::from_le_bytes([blk[4 + 4 * ib32], blk[5 + 4 * ib32]]) as u32;
+                    let db = d * (0.5 + (a1 >> 28) as f32) * 0.25;
+                    let ab = [
+                        (a0 & 0xFF) as u8,
+                        (a0 >> 8) as u8,
+                        (a1 & 0xFF) as u8,
+                        (a1 >> 8) as u8,
+                    ];
+                    for l in 0..4 {
+                        let grid = g8(&IQ2XXS_GRID, ab[l] as usize);
+                        let signs = KSIGNS_IQ2XS[((a1 >> (7 * l)) & 127) as usize];
+                        for j in 0..8 {
+                            y[ib32 * 32 + l * 8 + j] = db * grid[j] as f32 * iq_sign(signs, j);
+                        }
+                    }
+                }
+            }
+        }
+        Iq2Xs => {
+            for (bi, blk) in src.chunks_exact(74).enumerate() {
+                let d = f16_at(blk, 0);
+                let y = &mut dst[bi * 256..bi * 256 + 256];
+                for ib32 in 0..8 {
+                    let sc = blk[66 + ib32];
+                    let db = [
+                        d * (0.5 + (sc & 0xF) as f32) * 0.25,
+                        d * (0.5 + (sc >> 4) as f32) * 0.25,
+                    ];
+                    for l in 0..4 {
+                        let word = u16::from_le_bytes([
+                            blk[2 + 4 * ib32 + l],
+                            blk[3 + 4 * ib32 + l],
+                        ]) as usize;
+                        let idx = word & 511;
+                        let signs = KSIGNS_IQ2XS[(word >> 9) & 127];
+                        let grid = g8(&IQ2XS_GRID, idx);
+                        for j in 0..8 {
+                            y[ib32 * 32 + l * 8 + j] =
+                                db[l / 2] * grid[j] as f32 * iq_sign(signs, j);
+                        }
+                    }
+                }
+            }
+        }
+        Iq2S => {
+            for (bi, blk) in src.chunks_exact(82).enumerate() {
+                let d = f16_at(blk, 0);
+                let y = &mut dst[bi * 256..bi * 256 + 256];
+                for ib32 in 0..8 {
+                    let sc = blk[74 + ib32];
+                    let db = [
+                        d * (0.5 + (sc & 0xF) as f32) * 0.25,
+                        d * (0.5 + (sc >> 4) as f32) * 0.25,
+                    ];
+                    for l in 0..4 {
+                        let qs = blk[2 + 4 * ib32 + l] as usize;
+                        let qh = blk[66 + ib32] as usize;
+                        let idx = qs | ((qh << (8 - 2 * l)) & 0x300);
+                        let signs = blk[34 + 4 * ib32 + l];
+                        let grid = g8(&IQ2S_GRID, idx);
+                        for j in 0..8 {
+                            y[ib32 * 32 + l * 8 + j] =
+                                db[l / 2] * grid[j] as f32 * iq_sign(signs, j);
+                        }
+                    }
+                }
+            }
+        }
+        Iq3Xxs => {
+            for (bi, blk) in src.chunks_exact(98).enumerate() {
+                let d = f16_at(blk, 0);
+                let y = &mut dst[bi * 256..bi * 256 + 256];
+                for ib32 in 0..8 {
+                    let aux = u32::from_le_bytes([
+                        blk[66 + 4 * ib32],
+                        blk[67 + 4 * ib32],
+                        blk[68 + 4 * ib32],
+                        blk[69 + 4 * ib32],
+                    ]);
+                    let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
+                    for l in 0..4 {
+                        let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
+                        let g1 = g4(&IQ3XXS_GRID, blk[2 + 8 * ib32 + 2 * l] as usize);
+                        let g2 = g4(&IQ3XXS_GRID, blk[2 + 8 * ib32 + 2 * l + 1] as usize);
+                        for j in 0..4 {
+                            y[ib32 * 32 + l * 8 + j] = db * g1[j] as f32 * iq_sign(signs, j);
+                            y[ib32 * 32 + l * 8 + j + 4] =
+                                db * g2[j] as f32 * iq_sign(signs, j + 4);
+                        }
+                    }
+                }
+            }
+        }
+        Iq3S => {
+            for (bi, blk) in src.chunks_exact(110).enumerate() {
+                let d = f16_at(blk, 0);
+                let y = &mut dst[bi * 256..bi * 256 + 256];
+                for ib32 in (0..8).step_by(2) {
+                    let sc = blk[106 + ib32 / 2];
+                    let db = [
+                        d * (1.0 + 2.0 * (sc & 0xF) as f32),
+                        d * (1.0 + 2.0 * (sc >> 4) as f32),
+                    ];
+                    for half in 0..2 {
+                        let qbase = 2 + 8 * (ib32 + half);
+                        let sbase = 74 + 4 * (ib32 + half);
+                        let qh = blk[66 + ib32 + half] as usize;
+                        for l in 0..4 {
+                            let g1 = g4(
+                                &IQ3S_GRID,
+                                blk[qbase + 2 * l] as usize | ((qh << (8 - 2 * l)) & 256),
+                            );
+                            let g2 = g4(
+                                &IQ3S_GRID,
+                                blk[qbase + 2 * l + 1] as usize | ((qh << (7 - 2 * l)) & 256),
+                            );
+                            let signs = blk[sbase + l];
+                            for j in 0..4 {
+                                let o = (ib32 + half) * 32 + l * 8;
+                                y[o + j] = db[half] * g1[j] as f32 * iq_sign(signs, j);
+                                y[o + j + 4] = db[half] * g2[j] as f32 * iq_sign(signs, j + 4);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Iq1S => {
+            for (bi, blk) in src.chunks_exact(50).enumerate() {
+                let d = f16_at(blk, 0);
+                let y = &mut dst[bi * 256..bi * 256 + 256];
+                for ib in 0..8 {
+                    let qh = u16::from_le_bytes([blk[2 + 2 * ib], blk[3 + 2 * ib]]);
+                    let dl = d * (2.0 * ((qh >> 12) & 7) as f32 + 1.0);
+                    let delta = if qh & 0x8000 != 0 { -0.125 } else { 0.125 };
+                    for l in 0..4 {
+                        let idx =
+                            blk[34 + 4 * ib + l] as usize | (((qh >> (3 * l)) & 7) as usize) << 8;
+                        let grid = grid8_signed(&IQ1S_GRID, idx);
+                        for j in 0..8 {
+                            y[ib * 32 + l * 8 + j] = dl * (grid[j] as f32 + delta);
+                        }
+                    }
+                }
+            }
+        }
+        Iq1M => {
+            for (bi, blk) in src.chunks_exact(56).enumerate() {
+                let sc = [
+                    u16::from_le_bytes([blk[48], blk[49]]),
+                    u16::from_le_bytes([blk[50], blk[51]]),
+                    u16::from_le_bytes([blk[52], blk[53]]),
+                    u16::from_le_bytes([blk[54], blk[55]]),
+                ];
+                let scale_bits = (sc[0] >> 12)
+                    | ((sc[1] >> 8) & 0x00F0)
+                    | ((sc[2] >> 4) & 0x0F00)
+                    | (sc[3] & 0xF000);
+                let d = f16_to_f32(scale_bits as u16);
+                let y = &mut dst[bi * 256..bi * 256 + 256];
+                for ib in 0..8 {
+                    let dl1 = d * (2.0 * ((sc[ib / 2] >> (6 * (ib % 2))) & 0x7) as f32 + 1.0);
+                    let dl2 =
+                        d * (2.0 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 0x7) as f32 + 1.0);
+                    let qh0 = blk[32 + 2 * ib] as usize;
+                    let qh1 = blk[33 + 2 * ib] as usize;
+                    let idx = [
+                        blk[4 * ib] as usize | ((qh0 << 8) & 0x700),
+                        blk[4 * ib + 1] as usize | ((qh0 << 4) & 0x700),
+                        blk[4 * ib + 2] as usize | ((qh1 << 8) & 0x700),
+                        blk[4 * ib + 3] as usize | ((qh1 << 4) & 0x700),
+                    ];
+                    let delta = [
+                        if qh0 & 0x08 != 0 { -0.125 } else { 0.125 },
+                        if qh0 & 0x80 != 0 { -0.125 } else { 0.125 },
+                        if qh1 & 0x08 != 0 { -0.125 } else { 0.125 },
+                        if qh1 & 0x80 != 0 { -0.125 } else { 0.125 },
+                    ];
+                    for l in 0..4 {
+                        let grid = grid8_signed(&IQ1S_GRID, idx[l]);
+                        for j in 0..8 {
+                            y[ib * 32 + l * 8 + j] = if l < 2 { dl1 } else { dl2 }
+                                * (grid[j] as f32 + delta[l]);
+                        }
+                    }
+                }
+            }
+        }
+        Iq4Xs => {
+            for (bi, blk) in src.chunks_exact(136).enumerate() {
+                let d = f16_at(blk, 0);
+                let scales_h = u16::from_le_bytes([blk[2], blk[3]]) as u32;
+                let y = &mut dst[bi * 256..bi * 256 + 256];
+                for ib in 0..8 {
+                    let ls = ((blk[4 + ib / 2] >> (4 * (ib % 2))) & 0xF) as i32
+                        | (((scales_h >> (2 * ib)) & 3) as i32) << 4;
+                    let dl = d * (ls - 32) as f32;
+                    for j in 0..16 {
+                        let q = blk[8 + 16 * ib + j];
+                        y[ib * 32 + j] = dl * KVALUES_IQ4NL[(q & 0xF) as usize] as f32;
+                        y[ib * 32 + 16 + j] = dl * KVALUES_IQ4NL[(q >> 4) as usize] as f32;
+                    }
                 }
             }
         }

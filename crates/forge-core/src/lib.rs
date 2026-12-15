@@ -7,6 +7,7 @@
 
 pub mod error;
 pub mod gguf;
+mod iq_tables;
 pub mod model;
 pub mod quant;
 pub mod tokenizer;
