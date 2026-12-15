@@ -35,6 +35,121 @@ pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+pub fn sigmoid(x: f32) -> f32 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+pub fn softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        (1.0 + x.exp()).ln()
+    }
+}
+
+/// L2 normalization as in llama.cpp's `build_gdn_l2_norm`:
+/// `x / sqrt(sum(x^2) + eps)`.
+pub fn l2_norm_inplace(x: &mut [f32], eps: f32) {
+    let mut ss = 0f32;
+    for v in x.iter() {
+        ss += v * v;
+    }
+    let scale = 1.0 / (ss + eps).sqrt();
+    for v in x.iter_mut() {
+        *v *= scale;
+    }
+}
+
+/// Hyper-connection mix collapse: `mixed[d] = mean_s xn[s][d] * sigmoid(gate[s][d])`.
+/// `xn`/`gate` are stream-major `[hc][n_embd]`, weights already applied.
+pub fn hc_mix_collapse(xn: &[f32], gate: &[f32], hc: usize, n_embd: usize, out: &mut [f32]) {
+    debug_assert_eq!(xn.len(), hc * n_embd);
+    debug_assert_eq!(gate.len(), hc * n_embd);
+    debug_assert_eq!(out.len(), n_embd);
+    out.fill(0.0);
+    let inv = 1.0 / hc as f32;
+    for s in 0..hc {
+        for d in 0..n_embd {
+            out[d] += xn[s * n_embd + d] * sigmoid(gate[s * n_embd + d]);
+        }
+    }
+    for v in out.iter_mut() {
+        *v *= inv;
+    }
+}
+
+/// Hyper-connection combine: `residual[s][d] += 2*sigmoid(inject[s]) * block_out[d]`.
+pub fn hc_combine(residual: &mut [f32], block_out: &[f32], inject: &[f32]) {
+    let n_embd = block_out.len();
+    debug_assert_eq!(residual.len(), inject.len() * n_embd);
+    for (s, &inj) in inject.iter().enumerate() {
+        let w = 2.0 * sigmoid(inj);
+        for d in 0..n_embd {
+            residual[s * n_embd + d] += w * block_out[d];
+        }
+    }
+}
+
+/// One GatedDeltaNet step (scalar-gate form, as in ggml's
+/// `ggml_compute_forward_gated_delta_net`).
+///
+/// `state` is the transposed state `M[j][i] = S[i][j]` in row-major `[d][d]`
+/// layout. `gate_log` is the log decay (<= 0), `beta` in (0, 1).
+pub fn gated_delta_step(
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    gate_log: f32,
+    beta: f32,
+    out: &mut [f32],
+) {
+    let d = q.len();
+    debug_assert_eq!(state.len(), d * d);
+    debug_assert_eq!(k.len(), d);
+    debug_assert_eq!(v.len(), d);
+    debug_assert_eq!(out.len(), d);
+
+    let decay = gate_log.exp();
+    for row in state.chunks_exact_mut(d) {
+        for x in row.iter_mut() {
+            *x *= decay;
+        }
+    }
+
+    let mut delta = vec![0f32; d];
+    for j in 0..d {
+        let row = &state[j * d..(j + 1) * d];
+        let mut sum = 0f32;
+        for i in 0..d {
+            sum += row[i] * k[i];
+        }
+        delta[j] = (v[j] - sum) * beta;
+    }
+    for j in 0..d {
+        let dj = delta[j];
+        let row = &mut state[j * d..(j + 1) * d];
+        for i in 0..d {
+            row[i] += dj * k[i];
+        }
+    }
+
+    let scale = 1.0 / (d as f32).sqrt();
+    for j in 0..d {
+        let row = &state[j * d..(j + 1) * d];
+        let mut sum = 0f32;
+        for i in 0..d {
+            sum += row[i] * q[i];
+        }
+        out[j] = sum * scale;
+    }
+}
+
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     let mut s = 0f32;
@@ -97,5 +212,62 @@ mod tests {
         rope(&mut x, 7, 10000.0);
         let n1: f32 = x.iter().map(|v| v * v).sum();
         assert!((n0 - n1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn hc_combine_zero_inject_is_residual_add() {
+        let mut res = vec![1.0f32, 2.0, 3.0, 4.0]; // 2 streams x 2
+        hc_combine(&mut res, &[10.0, 20.0], &[0.0, 0.0]);
+        // 2*sigmoid(0) = 1
+        assert_eq!(res, vec![11.0, 22.0, 13.0, 24.0]);
+    }
+
+    #[test]
+    fn hc_mix_collapse_zero_gate() {
+        let xn = [2.0f32, 4.0, 6.0, 8.0]; // 2 streams x 2
+        let gate = [0.0f32; 4];
+        let mut out = [0.0f32; 2];
+        hc_mix_collapse(&xn, &gate, 2, 2, &mut out);
+        // 0.5 * mean(2,6), 0.5 * mean(4,8)
+        assert!((out[0] - 2.0).abs() < 1e-6);
+        assert!((out[1] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn l2_norm_basic() {
+        let mut x = [3.0f32, 4.0];
+        l2_norm_inplace(&mut x, 0.0);
+        assert!((x[0] - 0.6).abs() < 1e-6);
+        assert!((x[1] - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gated_delta_step_matches_ggml_semantics() {
+        let d = 2;
+        let mut state = vec![0.0f32; d * d];
+        let mut out = [0.0f32; 2];
+        // zero state, beta=1, no decay: writes v along k, reads along q
+        gated_delta_step(&mut state, &[1.0, 0.0], &[1.0, 0.0], &[2.0, 0.0], 0.0, 1.0, &mut out);
+        assert!((out[0] - 2.0 / std::f32::consts::SQRT_2).abs() < 1e-6);
+        assert!(out[1].abs() < 1e-6);
+        // decay by half, beta=0 (state only decays): out halves
+        gated_delta_step(
+            &mut state,
+            &[1.0, 0.0],
+            &[0.0, 1.0],
+            &[0.0, 0.0],
+            -std::f32::consts::LN_2,
+            0.0,
+            &mut out,
+        );
+        assert!((out[0] - 1.0 / std::f32::consts::SQRT_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sigmoid_softplus_basics() {
+        assert!((sigmoid(0.0) - 0.5).abs() < 1e-6);
+        assert!((softplus(0.0) - std::f32::consts::LN_2).abs() < 1e-6);
+        assert!((sigmoid(20.0) - 1.0).abs() < 1e-6);
+        assert!(sigmoid(-20.0) < 1e-6);
     }
 }

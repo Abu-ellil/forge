@@ -5,7 +5,9 @@
 
 pub mod matmul;
 pub mod ops;
+pub mod qwen4;
 pub mod sampler;
 pub mod transformer;
 
+pub use qwen4::Qwen4Engine;
 pub use transformer::Engine;

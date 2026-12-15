@@ -7,7 +7,7 @@ use std::time::Instant;
 use forge_core::gguf::{Gguf, MetaValue};
 use forge_core::tokenizer::Tokenizer;
 use forge_cpu::sampler::{sample, Rng};
-use forge_cpu::Engine;
+use forge_cpu::{Engine, Qwen4Engine};
 use forge_vk::context::Gpu;
 use forge_vk::gpu_model::GpuModel;
 
@@ -212,6 +212,23 @@ fn real_main() -> Result<(), String> {
                     };
                     generate(&mut hy, &prompt_ids, &tok, &args)
                 }
+            } else if forge_core::model::Config::from_gguf(&g)
+                .map_err(|e| e.to_string())?
+                .is_qwen4exp()
+            {
+                let mut eng = Qwen4Engine::new_with_ctx(&g, args.ctx.unwrap_or(usize::MAX))
+                    .map_err(|e| e.to_string())?;
+                eprintln!(
+                    "arch {} layers {} embd {} hc {} experts {} ff-exp {:?} ctx {}",
+                    eng.cfg.arch,
+                    eng.cfg.n_layer,
+                    eng.cfg.n_embd,
+                    eng.cfg.hc_mult,
+                    eng.cfg.n_expert,
+                    eng.cfg.n_ff_exp.first().copied().unwrap_or(0),
+                    eng.cfg.n_ctx
+                );
+                generate(&mut eng, &prompt_ids, &tok, &args)
             } else {
                 let mut eng = Engine::new_with_ctx(&g, args.ctx.unwrap_or(usize::MAX)).map_err(|e| e.to_string())?;
                 if let Some(c) = args.ctx {
@@ -241,6 +258,19 @@ trait Forward {
 }
 
 impl Forward for Engine<'_> {
+    fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        self.forward(token).map_err(|e| e.to_string())
+    }
+    fn prompt(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        let mut logits = Vec::new();
+        for &t in tokens {
+            logits = self.forward(t).map_err(|e| e.to_string())?;
+        }
+        Ok(logits)
+    }
+}
+
+impl Forward for Qwen4Engine<'_> {
     fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
         self.forward(token).map_err(|e| e.to_string())
     }
