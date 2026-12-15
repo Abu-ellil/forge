@@ -37,6 +37,11 @@ RX 6600 XT on Windows).
 - [x] Batched prefill (prompt chunks pipelined in shared passes)
 - [x] CPU/GPU layer split (`-ngl`)
 - [x] 7B Q4_K_M runs fully on an 8 GB RX 6600 XT
+- [x] Qwen4 (`qwen4exp`) CPU path: hyper-connections, GatedDeltaNet linear
+      layers, QSA indexer attention, PLE n-gram embeddings, MoE + gated
+      shared expert, mmap + split-GGUF loading (validated on a synthetic
+      model; verification against a real Qwen4 file is pending)
+- [ ] Chunked prefill for Qwen4 linear/PLE layers, MTP head, vision tower
 - [ ] Faster GPU matvec (bandwidth target), MoE on the GPU
 - [ ] mmap model loading
 - [ ] GPU-side sampling

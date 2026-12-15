@@ -180,6 +180,49 @@ pub fn rope(x: &mut [f32], pos: usize, freq_base: f32) {
     }
 }
 
+/// Hash rows for the PLE n-gram embeddings, following llama.cpp's
+/// `llm_graph_input_qwen4exp_ple::set_input` (decode form):
+/// `mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1])`, rows per head from the
+/// mixed hash modulo each head's vocab size plus its offset. An EOS (or a
+/// missing predecessor) in the window cuts everything before it to EOS.
+pub fn ple_rows(
+    token: u32,
+    prev_tokens: &[u32],
+    eos: u32,
+    multipliers: &[u64],
+    vocab_sizes: &[u64],
+    offsets: &[u64],
+    ngram: usize,
+    per_gram: usize,
+) -> Vec<u32> {
+    let mut ctx = vec![eos as u64; ngram];
+    ctx[0] = token as u64;
+    let mut cut = false;
+    for s in 1..ngram {
+        let t = if cut || s > prev_tokens.len() {
+            None
+        } else {
+            Some(prev_tokens[prev_tokens.len() - s] as u64)
+        };
+        cut = cut || t.is_none() || t == Some(eos as u64);
+        ctx[s] = if cut { eos as u64 } else { t.unwrap() };
+    }
+
+    let mut rows = Vec::with_capacity((ngram - 1) * per_gram);
+    for n in 2..=ngram {
+        let mut mixed = ctx[0].wrapping_mul(multipliers[0]);
+        for j in 1..n {
+            mixed ^= ctx[j].wrapping_mul(multipliers[j]);
+        }
+        let base = (n - 2) * per_gram;
+        for g in 0..per_gram {
+            let h = base + g;
+            rows.push((mixed % vocab_sizes[h] + offsets[h]) as u32);
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +304,33 @@ mod tests {
             &mut out,
         );
         assert!((out[0] - 1.0 / std::f32::consts::SQRT_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ple_rows_hash() {
+        // token 10, predecessors (oldest..newest) [1,2,3], eos 0
+        // ctx = [10, 3, 2] (most recent predecessor first)
+        let rows = ple_rows(10, &[1, 2, 3], 0, &[100, 10, 1], &[1000, 1000, 1000, 1000], &[0, 100, 200, 300], 3, 2);
+        let m2 = (10u64 * 100) ^ (3u64 * 10);
+        let m3 = m2 ^ (2u64 * 1);
+        assert_eq!(
+            rows,
+            vec![
+                (m2 % 1000) as u32,
+                (m2 % 1000 + 100) as u32,
+                (m3 % 1000 + 200) as u32,
+                (m3 % 1000 + 300) as u32,
+            ]
+        );
+    }
+
+    #[test]
+    fn ple_rows_eos_cut() {
+        // predecessor is EOS (5): everything at/before it becomes EOS
+        let rows = ple_rows(7, &[5], 5, &[100, 10, 1], &[1000, 1000, 1000, 1000], &[0, 0, 0, 0], 3, 2);
+        // ctx = [7, 5, 5]; n=2: 700 ^ 50 = 750ish exact: 700^50 = 750
+        assert_eq!(rows[0], (700u64 ^ 50u64) as u32 % 1000);
+        assert_eq!(rows[2], ((700u64 ^ 50u64) ^ 5u64) as u32 % 1000);
     }
 
     #[test]

@@ -5,12 +5,14 @@
 //! it, following llama.cpp's `qwen4exp` graph (`build_hc_mix` /
 //! `build_hc_combine`).
 //!
-//! Implemented so far: hyper-connections, GatedDeltaNet linear-attention
-//! layers (decode form), and the Qwen4 FFN (softmax-routed MoE + gated
-//! shared expert, or dense).
+//! Implemented: hyper-connections, GatedDeltaNet linear-attention layers
+//! (decode form), QSA full-attention layers (indexer block selection over a
+//! KV cache), PLE n-gram injection, and the Qwen4 FFN (softmax-routed MoE +
+//! gated shared expert, or dense).
 //!
-//! Not yet: QSA full-attention layers (indexer sparse attention) and the
-//! PLE n-gram embedding layer. Both raise a clear `Unsupported` error.
+//! Not yet: chunked-prefill forms of the linear/PLE convolutions (decode
+//! only here), the MTP head, and the vision tower. Text-only files without
+//! PLE run through the same code path.
 
 use forge_core::gguf::Gguf;
 use forge_core::model::{Config, TensorMap};
@@ -19,8 +21,8 @@ use forge_core::{Error, Result};
 
 use crate::matmul::matvec;
 use crate::ops::{
-    gated_delta_step, hc_combine, hc_mix_collapse, l2_norm_inplace, rms_norm, sigmoid, silu,
-    softmax, softplus,
+    gated_delta_step, hc_combine, hc_mix_collapse, l2_norm_inplace, ple_rows, rms_norm, sigmoid,
+    silu, softmax, softplus,
 };
 
 pub struct Qwen4Engine<'a> {
@@ -35,7 +37,15 @@ pub struct Qwen4Engine<'a> {
     /// Per-layer GatedDeltaNet states: `[n_v_heads][d_state][d_state]`
     /// (transposed layout, as in ggml's gated-delta-net op).
     ssm_state: Vec<Vec<f32>>,
-    /// Recent tokens, kept for the upcoming PLE implementation.
+    /// KV caches for full-attention (QSA) layers, grown on demand:
+    /// `[pos * kv_dim ..]` per layer.
+    kv_k: Vec<Vec<f32>>,
+    kv_v: Vec<Vec<f32>>,
+    /// Raw indexer keys per full layer: `[pos * idx_dim ..]`.
+    idx_k: Vec<Vec<f32>>,
+    /// PLE dilated-conv history per layer: `[hc_dim][hist_len]`, oldest first.
+    ple_hist: Vec<Vec<f32>>,
+    /// Recent tokens, kept for the PLE n-gram hashing.
     token_hist: Vec<u32>,
 }
 
@@ -60,9 +70,10 @@ impl<'a> Qwen4Engine<'a> {
 
         let d = cfg.ssm_d_state;
         let conv_channels = 2 * d * cfg.ssm_n_group + d * cfg.ssm_dt_rank;
-        let mut conv_hist = Vec::with_capacity(cfg.n_layer);
-        let mut ssm_state = Vec::with_capacity(cfg.n_layer);
-        for il in 0..cfg.n_layer {
+        let n_trunk = cfg.trunk_layers();
+        let mut conv_hist = Vec::with_capacity(n_trunk);
+        let mut ssm_state = Vec::with_capacity(n_trunk);
+        for il in 0..n_trunk {
             if cfg.is_recurrent(il) {
                 if d == 0 || cfg.ssm_d_conv == 0 {
                     return Err(Error::Format(
@@ -79,6 +90,7 @@ impl<'a> Qwen4Engine<'a> {
         }
 
         let hc_dim = cfg.hc_dim();
+        let n_layer = cfg.trunk_layers();
         Ok(Qwen4Engine {
             g,
             cfg,
@@ -87,6 +99,10 @@ impl<'a> Qwen4Engine<'a> {
             res_hc: vec![0f32; hc_dim],
             conv_hist,
             ssm_state,
+            kv_k: vec![Vec::new(); n_trunk],
+            kv_v: vec![Vec::new(); n_trunk],
+            idx_k: vec![Vec::new(); n_trunk],
+            ple_hist: vec![Vec::new(); n_trunk],
             token_hist: Vec::new(),
         })
     }
@@ -99,6 +115,18 @@ impl<'a> Qwen4Engine<'a> {
         }
         for s in &mut self.ssm_state {
             s.iter_mut().for_each(|v| *v = 0.0);
+        }
+        for c in &mut self.kv_k {
+            c.clear();
+        }
+        for c in &mut self.kv_v {
+            c.clear();
+        }
+        for c in &mut self.idx_k {
+            c.clear();
+        }
+        for h in &mut self.ple_hist {
+            h.iter_mut().for_each(|v| *v = 0.0);
         }
         self.token_hist.clear();
     }
@@ -362,7 +390,7 @@ impl<'a> Qwen4Engine<'a> {
         let mut down = vec![0f32; n_embd];
         let has_gate_up_merged = self.tm.get(&p("ffn_gate_up_exps.weight")).is_some();
         for &e in selected {
-            let w_e = logits[e] * inv;
+            let w_e = logits[e] * inv * cfg.expert_weights_scale;
             if has_gate_up_merged {
                 let ti = self.tm.require(&p("ffn_gate_up_exps.weight"))?;
                 let slab_elems = ti.dims[0] as usize * ti.dims[1] as usize;
@@ -416,6 +444,346 @@ impl<'a> Qwen4Engine<'a> {
         Ok(())
     }
 
+    fn grouped_norm(&self, x: &[f32], gamma_name: &str, out: &mut [f32]) -> Result<()> {
+        let gamma = self.tensor_f32(gamma_name)?;
+        let n = self.cfg.n_embd;
+        for s in 0..self.cfg.hc_mult {
+            rms_norm(
+                &x[s * n..(s + 1) * n],
+                &gamma[s * n..(s + 1) * n],
+                self.cfg.rms_eps,
+                &mut out[s * n..(s + 1) * n],
+            );
+        }
+        Ok(())
+    }
+
+    /// PLE n-gram embedding injection for one token (decode form).
+    fn ple_step(&mut self, il: usize, token: u32) -> Result<()> {
+        let (hc, n, hc_dim, ngram, per_gram, kern, eos) = {
+            let c = &self.cfg;
+            (
+                c.hc_mult,
+                c.n_embd,
+                c.hc_dim(),
+                c.ple_ngram_size,
+                c.ple_heads_per_ngram,
+                c.ple_conv_kernel,
+                c.ple_eos_token_id,
+            )
+        };
+        if kern == 0 || ngram < 2 || per_gram == 0 {
+            return Err(Error::Format("PLE config incomplete (ple.conv_kernel/ngram_size/heads_per_ngram)".into()));
+        }
+        let p = |s: &str| format!("blk.{il}.{s}");
+
+        let rows = ple_rows(
+            token,
+            &self.token_hist,
+            eos,
+            &self.cfg.ple_layer_multipliers,
+            &self.cfg.ple_head_vocab_sizes,
+            &self.cfg.ple_head_offsets,
+            ngram,
+            per_gram,
+        );
+
+        // gather hashed rows from the (huge, lazily paged) n-gram table
+        let ti = self.tm.require("per_layer_token_embd.weight")?;
+        let head_dim = ti.dims[0] as usize;
+        let row_bytes = ti.ty.nbytes(head_dim);
+        let data = self.g.tensor_data(ti);
+        let mut emb = vec![0f32; rows.len() * head_dim];
+        for (h, &r) in rows.iter().enumerate() {
+            let start = r as usize * row_bytes;
+            if start + row_bytes > data.len() {
+                return Err(Error::Format(format!("PLE row {r} out of range")));
+            }
+            dequantize(
+                ti.ty,
+                &data[start..start + row_bytes],
+                &mut emb[h * head_dim..(h + 1) * head_dim],
+            )?;
+        }
+        if self.tm.get("per_layer_token_embd.scale").is_some() {
+            let s = self.tensor_f32("per_layer_token_embd.scale")?[0];
+            for v in emb.iter_mut() {
+                *v *= s;
+            }
+        }
+
+        let mut key = vec![0f32; hc_dim];
+        let mut value = vec![0f32; n];
+        self.mm(&p("ple_key.weight"), &emb, &mut key)?;
+        self.mm(&p("ple_value.weight"), &emb, &mut value)?;
+
+        let res_snapshot = self.res_hc.clone();
+        let mut key_g = vec![0f32; hc_dim];
+        let mut query_g = vec![0f32; hc_dim];
+        self.grouped_norm(&key, &p("ple_norm_key.weight"), &mut key_g)?;
+        self.grouped_norm(&res_snapshot, &p("ple_norm_query.weight"), &mut query_g)?;
+
+        // per-stream signed-sqrt sigmoid gate
+        let mut gated = vec![0f32; hc_dim];
+        let inv_sqrt_n = 1.0 / (n as f32).sqrt();
+        for s in 0..hc {
+            let mut dot = 0f32;
+            for d in 0..n {
+                dot += key_g[s * n + d] * query_g[s * n + d];
+            }
+            let s_val = dot * inv_sqrt_n;
+            let sign = if s_val > 0.0 {
+                1.0
+            } else if s_val < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
+            let g = sigmoid(sign * s_val.abs().max(1e-6).sqrt());
+            for d in 0..n {
+                gated[s * n + d] = value[d] * g;
+            }
+        }
+
+        let mut normalized = vec![0f32; hc_dim];
+        self.grouped_norm(&gated.clone(), &p("ple_norm_conv.weight"), &mut normalized)?;
+
+        // dilated causal depthwise conv over hc_dim channels
+        let kernel = self.tensor_f32(&p("ple_conv1d.weight"))?;
+        let dil = ngram;
+        let hist_len = (kern - 1) * dil;
+        if self.ple_hist[il].len() < hc_dim * hist_len {
+            self.ple_hist[il].resize(hc_dim * hist_len, 0.0);
+        }
+        let mut conv_out = vec![0f32; hc_dim];
+        {
+            let hist = &self.ple_hist[il];
+            for c in 0..hc_dim {
+                let koff = c * kern;
+                let mut acc = 0f32;
+                for k in 0..kern {
+                    let lag = (kern - 1 - k) * dil;
+                    let v = if lag == 0 {
+                        normalized[c]
+                    } else if lag <= hist_len {
+                        hist[c * hist_len + (hist_len - lag)]
+                    } else {
+                        0.0
+                    };
+                    acc += kernel[koff + k] * v;
+                }
+                conv_out[c] = silu(acc);
+            }
+        }
+        {
+            let hist = &mut self.ple_hist[il];
+            for c in 0..hc_dim {
+                let base = c * hist_len;
+                if hist_len > 0 {
+                    for i in 0..hist_len - 1 {
+                        hist[base + i] = hist[base + i + 1];
+                    }
+                    hist[base + hist_len - 1] = normalized[c];
+                }
+            }
+        }
+
+        for i in 0..hc_dim {
+            self.res_hc[i] += gated[i] + conv_out[i];
+        }
+        Ok(())
+    }
+
+    /// QSA full attention for one token: q/k RMSNorm + RoPE, optional
+    /// indexer block selection, gated output projection.
+    #[allow(clippy::too_many_arguments)]
+    fn full_attn(&mut self, cur: &[f32], il: usize, out: &mut [f32]) -> Result<()> {
+        let (n_head, n_head_kv, hd, rope_dim, theta, eps, ratio, idx_dim, idx_heads, idx_topk, pos) = {
+            let c = &self.cfg;
+            (
+                c.n_head,
+                c.n_head_kv,
+                c.head_dim,
+                c.rope_dim,
+                c.rope_theta,
+                c.rms_eps,
+                c.compress_ratios.get(il).copied().unwrap_or(0) as usize,
+                c.indexer_dim,
+                c.indexer_heads,
+                c.indexer_top_k,
+                self.pos,
+            )
+        };
+        let kv_dim = n_head_kv * hd;
+        let p = format!("blk.{il}");
+
+        // wq packs [q | gate] per head
+        let mut wq = vec![0f32; 2 * n_head * hd];
+        self.mm(&format!("{p}.attn_q.weight"), cur, &mut wq)?;
+        let mut qvec = vec![0f32; n_head * hd];
+        let mut gate = vec![0f32; n_head * hd];
+        for h in 0..n_head {
+            qvec[h * hd..(h + 1) * hd].copy_from_slice(&wq[h * 2 * hd..h * 2 * hd + hd]);
+            gate[h * hd..(h + 1) * hd].copy_from_slice(&wq[h * 2 * hd + hd..(h + 1) * 2 * hd]);
+        }
+        let mut kvec = vec![0f32; kv_dim];
+        let mut vvec = vec![0f32; kv_dim];
+        self.mm(&format!("{p}.attn_k.weight"), cur, &mut kvec)?;
+        self.mm(&format!("{p}.attn_v.weight"), cur, &mut vvec)?;
+
+        let rope_len = |dim: usize| {
+            let d = rope_dim.min(dim);
+            d - (d % 2)
+        };
+        let q_norm_w = self.tensor_f32(&format!("{p}.attn_q_norm.weight"))?;
+        let k_norm_w = self.tensor_f32(&format!("{p}.attn_k_norm.weight"))?;
+        let mut tmp = vec![0f32; hd];
+        for h in 0..n_head {
+            let seg: Vec<f32> = qvec[h * hd..(h + 1) * hd].to_vec();
+            rms_norm(&seg, &q_norm_w, eps, &mut tmp);
+            qvec[h * hd..(h + 1) * hd].copy_from_slice(&tmp);
+            crate::ops::rope(&mut qvec[h * hd..h * hd + rope_len(hd)], pos, theta);
+        }
+        for h in 0..n_head_kv {
+            let seg: Vec<f32> = kvec[h * hd..(h + 1) * hd].to_vec();
+            rms_norm(&seg, &k_norm_w, eps, &mut tmp);
+            kvec[h * hd..(h + 1) * hd].copy_from_slice(&tmp);
+            crate::ops::rope(&mut kvec[h * hd..h * hd + rope_len(hd)], pos, theta);
+        }
+
+        // store KV for this position
+        {
+            let need = (pos + 1) * kv_dim;
+            if self.kv_k[il].len() < need {
+                self.kv_k[il].resize(need, 0.0);
+            }
+            if self.kv_v[il].len() < need {
+                self.kv_v[il].resize(need, 0.0);
+            }
+            self.kv_k[il][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&kvec);
+            self.kv_v[il][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&vvec);
+        }
+
+        // indexer block selection (dense when no ratio / no indexer tensors)
+        let n_tokens = pos + 1;
+        let mut selected: Vec<usize> = (0..n_tokens).collect();
+        let use_indexer = ratio > 0
+            && idx_dim > 0
+            && idx_heads > 0
+            && self.tm.get(&format!("{p}.indexer.k_proj.weight")).is_some();
+        if use_indexer {
+            let mut k_raw = vec![0f32; idx_dim];
+            self.mm(&format!("{p}.indexer.k_proj.weight"), cur, &mut k_raw)?;
+            {
+                let need = (pos + 1) * idx_dim;
+                if self.idx_k[il].len() < need {
+                    self.idx_k[il].resize(need, 0.0);
+                }
+                self.idx_k[il][pos * idx_dim..(pos + 1) * idx_dim].copy_from_slice(&k_raw);
+            }
+            let n_blocks = n_tokens / ratio;
+            let tail_start = n_blocks * ratio;
+
+            let k_norm_w = self.tensor_f32(&format!("{p}.indexer.k_norm.weight"))?;
+            let q_norm_w = self.tensor_f32(&format!("{p}.indexer.q_norm.weight"))?;
+            let mut q_idx = vec![0f32; idx_heads * idx_dim];
+            self.mm(&format!("{p}.indexer.q_proj.weight"), cur, &mut q_idx)?;
+            let rd = rope_len(idx_dim);
+            let mut itmp = vec![0f32; idx_dim];
+            for h in 0..idx_heads {
+                let seg: Vec<f32> = q_idx[h * idx_dim..(h + 1) * idx_dim].to_vec();
+                rms_norm(&seg, &q_norm_w, eps, &mut itmp);
+                q_idx[h * idx_dim..(h + 1) * idx_dim].copy_from_slice(&itmp);
+                if rd >= 2 {
+                    crate::ops::rope(&mut q_idx[h * idx_dim..h * idx_dim + rd], pos, theta);
+                }
+            }
+
+            let inv_sqrt = 1.0 / (idx_dim as f32).sqrt();
+            let mut scores = vec![0f32; n_blocks];
+            let mut pooled = vec![0f32; idx_dim];
+            let mut pooled_n = vec![0f32; idx_dim];
+            for b in 0..n_blocks {
+                pooled.fill(0.0);
+                for t in b * ratio..(b + 1) * ratio {
+                    let row = &self.idx_k[il][t * idx_dim..(t + 1) * idx_dim];
+                    for i in 0..idx_dim {
+                        pooled[i] += row[i];
+                    }
+                }
+                for v in pooled.iter_mut() {
+                    *v /= ratio as f32;
+                }
+                rms_norm(&pooled.clone(), &k_norm_w, eps, &mut pooled_n);
+                if rd >= 2 {
+                    crate::ops::rope(&mut pooled_n[..rd], b * ratio, theta);
+                }
+                let mut s = 0f32;
+                for h in 0..idx_heads {
+                    let mut dot = 0f32;
+                    for i in 0..idx_dim {
+                        dot += q_idx[h * idx_dim + i] * pooled_n[i];
+                    }
+                    s += dot.max(0.0) * inv_sqrt;
+                }
+                scores[b] = s;
+            }
+
+            let n_top = (idx_topk / ratio).min(n_blocks);
+            let mut order: Vec<usize> = (0..n_blocks).collect();
+            order.sort_by(|&a, &b| {
+                scores[b]
+                    .partial_cmp(&scores[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let mut keep = vec![false; n_tokens];
+            for &b in &order[..n_top] {
+                for t in b * ratio..(b + 1) * ratio {
+                    keep[t] = true;
+                }
+            }
+            for t in tail_start..n_tokens {
+                keep[t] = true;
+            }
+            selected = keep
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| **k)
+                .map(|(i, _)| i)
+                .collect();
+        }
+
+        // dense GQA attention over the selected cells
+        let groups = if n_head_kv > 0 { (n_head / n_head_kv).max(1) } else { 1 };
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut attnout = vec![0f32; n_head * hd];
+        let mut scores = vec![0f32; selected.len()];
+        for h in 0..n_head {
+            let kvh = (h / groups).min(n_head_kv.saturating_sub(1));
+            let q_h = &qvec[h * hd..(h + 1) * hd];
+            for (si, &t) in selected.iter().enumerate() {
+                let kseg = &self.kv_k[il][t * kv_dim + kvh * hd..t * kv_dim + kvh * hd + hd];
+                let mut dot = 0f32;
+                for i in 0..hd {
+                    dot += q_h[i] * kseg[i];
+                }
+                scores[si] = dot * scale;
+            }
+            softmax(&mut scores);
+            for (si, &t) in selected.iter().enumerate() {
+                let vseg = &self.kv_v[il][t * kv_dim + kvh * hd..t * kv_dim + kvh * hd + hd];
+                for i in 0..hd {
+                    attnout[h * hd + i] += scores[si] * vseg[i];
+                }
+            }
+            for i in 0..hd {
+                attnout[h * hd + i] *= sigmoid(gate[h * hd + i]);
+            }
+        }
+
+        self.mm(&format!("{p}.attn_output.weight"), &attnout, out)
+    }
+
     fn embed(&self, token: u32, out: &mut [f32]) -> Result<()> {
         let ti = self.tm.require("token_embd.weight")?;
         let row_bytes = ti.ty.nbytes(self.cfg.n_embd);
@@ -431,7 +799,7 @@ impl<'a> Qwen4Engine<'a> {
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>> {
         let (n_ctx, n, hc, n_layer, n_vocab) = {
             let c = &self.cfg;
-            (c.n_ctx, c.n_embd, c.hc_mult, c.n_layer, c.n_vocab)
+            (c.n_ctx, c.n_embd, c.hc_mult, c.trunk_layers(), c.n_vocab)
         };
         if self.pos >= n_ctx {
             return Err(Error::Format("context length exceeded".into()));
@@ -450,9 +818,7 @@ impl<'a> Qwen4Engine<'a> {
 
         for il in 0..n_layer {
             if self.cfg.ple_layers.contains(&il) {
-                return Err(Error::Unsupported(format!(
-                    "PLE n-gram layer {il} not implemented yet"
-                )));
+                self.ple_step(il, token)?;
             }
             let p = |s: &str| format!("blk.{il}.{s}");
 
@@ -470,10 +836,7 @@ impl<'a> Qwen4Engine<'a> {
             if self.cfg.is_recurrent(il) {
                 self.linear_attn(&mixed.clone(), il, &mut attn_out)?;
             } else {
-                return Err(Error::Unsupported(format!(
-                    "QSA full-attention layer {il} not implemented yet \
-                     (indexer sparse attention)"
-                )));
+                self.full_attn(&mixed.clone(), il, &mut attn_out)?;
             }
             hc_combine(&mut self.res_hc, &attn_out, &inject);
 
@@ -494,11 +857,11 @@ impl<'a> Qwen4Engine<'a> {
         // final hyper-connection mixer = output norm (no separate tensor)
         self.hc_mix(
             &self.res_hc.clone(),
-            "hc_head_norm.weight",
-            "hc_head_down.weight",
-            "hc_head_up.weight",
-            "hc_head_inject.weight",
-            "hc_head_down_inject.weight",
+            "output_hc_norm.weight",
+            "output_hc_down.weight",
+            "output_hc_up.weight",
+            "output_hc_inject.weight",
+            "output_hc_down_inject.weight",
             &mut mixed,
             &mut inject,
         )?;

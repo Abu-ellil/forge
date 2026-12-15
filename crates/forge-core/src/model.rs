@@ -58,6 +58,16 @@ pub struct Config {
     pub ple_heads_per_ngram: usize,
     pub ple_conv_kernel: usize,
     pub n_embd_per_layer: usize,
+    /// MoE expert weight scale (1.0 default).
+    pub expert_weights_scale: f32,
+    /// PLE n-gram hash constants.
+    pub ple_layer_multipliers: Vec<u64>,
+    pub ple_head_offsets: Vec<u64>,
+    pub ple_head_vocab_sizes: Vec<u64>,
+    pub ple_eos_token_id: u32,
+    pub ple_image_token_id: u32,
+    /// MTP/NextN layers included in `block_count` (0 for most models).
+    pub n_layer_nextn: usize,
 }
 
 impl Config {
@@ -89,6 +99,14 @@ impl Config {
                     a.iter().filter_map(|v| v.as_usize()).collect()
                 }
                 Some(v) => v.as_usize().map(|x| vec![x]).unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        let get_u64_arr = |name: &str| -> Vec<u64> {
+            use crate::gguf::MetaValue;
+            match get(name) {
+                Some(MetaValue::Array(a)) => a.iter().filter_map(|v| v.as_u64()).collect(),
+                Some(v) => v.as_u64().map(|x| vec![x]).unwrap_or_default(),
                 None => Vec::new(),
             }
         };
@@ -213,6 +231,17 @@ impl Config {
             n_embd_per_layer: get("embedding_length_per_layer_input")
                 .and_then(|v| v.as_usize())
                 .unwrap_or(0),
+            expert_weights_scale: match get("expert_weights_scale") {
+                Some(crate::gguf::MetaValue::F32(x)) => *x,
+                Some(crate::gguf::MetaValue::F64(x)) => *x as f32,
+                _ => 1.0,
+            },
+            ple_layer_multipliers: get_u64_arr("ple.layer_multipliers"),
+            ple_head_offsets: get_u64_arr("ple.head_offsets"),
+            ple_head_vocab_sizes: get_u64_arr("ple.head_vocab_sizes"),
+            ple_eos_token_id: get("ple.eos_token_id").and_then(|v| v.as_u32()).unwrap_or(0),
+            ple_image_token_id: get("ple.image_token_id").and_then(|v| v.as_u32()).unwrap_or(0),
+            n_layer_nextn: get("nextn_predict_layers").and_then(|v| v.as_usize()).unwrap_or(0),
             arch,
         })
     }
@@ -235,6 +264,11 @@ impl Config {
     /// Width of the hyper-connection residual stream.
     pub fn hc_dim(&self) -> usize {
         self.hc_mult * self.n_embd
+    }
+
+    /// Trunk layers excluding any MTP/NextN blocks counted in `block_count`.
+    pub fn trunk_layers(&self) -> usize {
+        self.n_layer.saturating_sub(self.n_layer_nextn).max(1)
     }
 }
 
