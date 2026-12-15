@@ -90,7 +90,6 @@ impl<'a> Qwen4Engine<'a> {
         }
 
         let hc_dim = cfg.hc_dim();
-        let n_layer = cfg.trunk_layers();
         Ok(Qwen4Engine {
             g,
             cfg,

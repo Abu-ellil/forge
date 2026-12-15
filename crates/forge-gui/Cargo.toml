@@ -1,0 +1,14 @@
+[package]
+name = "forge-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native desktop chat UI for Forge (egui)"
+
+[dependencies]
+forge-core = { path = "../forge-core" }
+forge-cpu = { path = "../forge-cpu" }
+forge-vk = { path = "../forge-vk" }
+eframe = "0.32"
+egui = "0.32"
+rfd = "0.15"

@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/forge-core", "crates/forge-cpu", "crates/forge-cli", "crates/forge-vk"]
+members = [
+    "crates/forge-core",
+    "crates/forge-cpu",
+    "crates/forge-cli",
+    "crates/forge-vk",
+    "crates/forge-gui",
+]
 
 [workspace.package]
 version = "0.1.0"
