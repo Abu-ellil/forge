@@ -28,6 +28,36 @@ pub struct Config {
     pub n_expert: usize,
     /// Experts activated per token.
     pub n_expert_used: usize,
+    /// Per-layer expert FFN width (`expert_feed_forward_length`, broadcast).
+    pub n_ff_exp: Vec<usize>,
+    /// Shared-expert FFN width (0 = none / same as dense FFN).
+    pub n_ff_shexp: usize,
+    /// Hyper-connection multiplicity (1 = plain residual stream).
+    pub hc_mult: usize,
+    /// Hyper-connection low-rank bottleneck width.
+    pub hc_low_rank: usize,
+    /// GatedDeltaNet (linear attention) dimensions; 0 for dense models.
+    pub ssm_d_conv: usize,
+    pub ssm_d_inner: usize,
+    pub ssm_d_state: usize,
+    pub ssm_dt_rank: usize,
+    pub ssm_n_group: usize,
+    /// Per-layer attention compression ratios (QSA layers; 0 = GatedDeltaNet/dense).
+    pub compress_ratios: Vec<u32>,
+    /// Per-layer: recurrent (linear-attention) instead of full attention.
+    pub recurrent: Vec<bool>,
+    /// Every Nth layer is full attention (0 = unset).
+    pub full_attention_interval: usize,
+    /// QSA indexer dimensions.
+    pub indexer_heads: usize,
+    pub indexer_dim: usize,
+    pub indexer_top_k: usize,
+    /// PLE n-gram embedding: layers carrying it and its shape parameters.
+    pub ple_layers: Vec<usize>,
+    pub ple_ngram_size: usize,
+    pub ple_heads_per_ngram: usize,
+    pub ple_conv_kernel: usize,
+    pub n_embd_per_layer: usize,
 }
 
 impl Config {
@@ -44,7 +74,34 @@ impl Config {
         let need_usize = |name: &str| -> Result<usize> {
             get(name)
                 .and_then(|v| v.as_usize())
+                .or_else(|| {
+                    get(name)
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_usize())
+                })
                 .ok_or_else(|| Error::Format(format!("{arch}.{name} missing")))
+        };
+        let get_usize_arr = |name: &str| -> Vec<usize> {
+            use crate::gguf::MetaValue;
+            match get(name) {
+                Some(MetaValue::Array(a)) => {
+                    a.iter().filter_map(|v| v.as_usize()).collect()
+                }
+                Some(v) => v.as_usize().map(|x| vec![x]).unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        let expand = |mut v: Vec<usize>, n: usize| -> Vec<usize> {
+            if v.is_empty() {
+                return vec![0; n];
+            }
+            if v.len() == 1 {
+                return vec![v[0]; n];
+            }
+            v.resize(n, *v.last().unwrap_or(&0));
+            v.truncate(n);
+            v
         };
 
         let n_embd = need_usize("embedding_length")?;
@@ -67,12 +124,45 @@ impl Config {
             .and_then(|v| v.as_usize())
             .unwrap_or(head_dim);
 
+        let n_layer = need_usize("block_count")?;
+        let n_ff = need_usize("feed_forward_length")?;
+
+        let full_attention_interval = get("full_attention_interval")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(0);
+        let recurrent = {
+            use crate::gguf::MetaValue;
+            let from_meta: Vec<bool> = match get("attention.recurrent_layers") {
+                Some(MetaValue::Array(a)) => a
+                    .iter()
+                    .map(|v| match v {
+                        MetaValue::Bool(b) => *b,
+                        MetaValue::U32(x) => *x != 0,
+                        MetaValue::I32(x) => *x != 0,
+                        _ => false,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if !from_meta.is_empty() {
+                let mut r = from_meta;
+                r.resize(n_layer, false);
+                r
+            } else if full_attention_interval > 0 {
+                (0..n_layer)
+                    .map(|i| (i + 1) % full_attention_interval != 0)
+                    .collect()
+            } else {
+                vec![false; n_layer]
+            }
+        };
+
         Ok(Config {
             n_vocab,
             n_ctx: get("context_length").and_then(|v| v.as_usize()).unwrap_or(4096),
             n_embd,
-            n_layer: need_usize("block_count")?,
-            n_ff: need_usize("feed_forward_length")?,
+            n_layer,
+            n_ff,
             n_head,
             n_head_kv,
             head_dim,
@@ -84,6 +174,45 @@ impl Config {
             attn_qkv_bias: g.tensor_info("blk.0.attn_q.bias").is_some(),
             n_expert: get("expert_count").and_then(|v| v.as_usize()).unwrap_or(0),
             n_expert_used: get("expert_used_count").and_then(|v| v.as_usize()).unwrap_or(0),
+            n_ff_exp: expand(get_usize_arr("expert_feed_forward_length"), n_layer),
+            n_ff_shexp: get("expert_shared_feed_forward_length")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(0),
+            hc_mult: get("hyper_connection.count")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(1),
+            hc_low_rank: get("hyper_connection.low_rank")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(0),
+            ssm_d_conv: get("ssm.conv_kernel").and_then(|v| v.as_usize()).unwrap_or(0),
+            ssm_d_inner: get("ssm.inner_size").and_then(|v| v.as_usize()).unwrap_or(0),
+            ssm_d_state: get("ssm.state_size").and_then(|v| v.as_usize()).unwrap_or(0),
+            ssm_dt_rank: get("ssm.time_step_rank").and_then(|v| v.as_usize()).unwrap_or(0),
+            ssm_n_group: get("ssm.group_count").and_then(|v| v.as_usize()).unwrap_or(0),
+            compress_ratios: get_usize_arr("attention.compress_ratios")
+                .iter()
+                .map(|&x| x as u32)
+                .collect(),
+            recurrent,
+            full_attention_interval,
+            indexer_heads: get("attention.indexer.head_count")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(0),
+            indexer_dim: get("attention.indexer.key_length")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(0),
+            indexer_top_k: get("attention.indexer.top_k")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(0),
+            ple_layers: get_usize_arr("ple.layers"),
+            ple_ngram_size: get("ple.ngram_size").and_then(|v| v.as_usize()).unwrap_or(0),
+            ple_heads_per_ngram: get("ple.heads_per_ngram")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(0),
+            ple_conv_kernel: get("ple.conv_kernel").and_then(|v| v.as_usize()).unwrap_or(0),
+            n_embd_per_layer: get("embedding_length_per_layer_input")
+                .and_then(|v| v.as_usize())
+                .unwrap_or(0),
             arch,
         })
     }
@@ -91,6 +220,21 @@ impl Config {
     /// Tensors per layer in the attention block, for sanity checks.
     pub fn kv_dim(&self) -> usize {
         self.n_head_kv * self.head_dim
+    }
+
+    /// Qwen4 (`qwen4exp` / `qwen4_moe`) hybrid architecture.
+    pub fn is_qwen4exp(&self) -> bool {
+        self.arch == "qwen4exp" || self.arch.starts_with("qwen4")
+    }
+
+    /// Whether layer `il` uses recurrent (GatedDeltaNet) attention.
+    pub fn is_recurrent(&self, il: usize) -> bool {
+        self.recurrent.get(il).copied().unwrap_or(false)
+    }
+
+    /// Width of the hyper-connection residual stream.
+    pub fn hc_dim(&self) -> usize {
+        self.hc_mult * self.n_embd
     }
 }
 
@@ -112,5 +256,97 @@ impl<'a> TensorMap<'a> {
     pub fn require(&self, name: &str) -> Result<&'a TensorInfo> {
         self.get(name)
             .ok_or_else(|| Error::Format(format!("tensor '{name}' missing")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::{Gguf, GGUF_MAGIC};
+
+    fn put_string(b: &mut Vec<u8>, s: &[u8]) {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s);
+    }
+    fn kv_u32(b: &mut Vec<u8>, k: &str, v: u32) {
+        put_string(b, k.as_bytes());
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    fn kv_str(b: &mut Vec<u8>, k: &str, v: &str) {
+        put_string(b, k.as_bytes());
+        b.extend_from_slice(&8u32.to_le_bytes());
+        put_string(b, v.as_bytes());
+    }
+    fn kv_arr_u32(b: &mut Vec<u8>, k: &str, vals: &[u32]) {
+        put_string(b, k.as_bytes());
+        b.extend_from_slice(&9u32.to_le_bytes());
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for v in vals {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn parses_qwen4exp_config() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes()); // tensors
+        b.extend_from_slice(&24u64.to_le_bytes()); // kv pairs
+        kv_str(&mut b, "general.architecture", "qwen4exp");
+        kv_u32(&mut b, "qwen4exp.embedding_length", 2048);
+        kv_u32(&mut b, "qwen4exp.attention.head_count", 16);
+        kv_u32(&mut b, "qwen4exp.attention.head_count_kv", 4);
+        kv_u32(&mut b, "qwen4exp.attention.key_length", 128);
+        kv_u32(&mut b, "qwen4exp.context_length", 1_048_576);
+        kv_u32(&mut b, "qwen4exp.block_count", 40);
+        kv_u32(&mut b, "qwen4exp.feed_forward_length", 5120);
+        kv_u32(&mut b, "qwen4exp.expert_count", 256);
+        kv_u32(&mut b, "qwen4exp.expert_used_count", 8);
+        kv_arr_u32(&mut b, "qwen4exp.expert_feed_forward_length", &[1024]);
+        kv_u32(&mut b, "qwen4exp.expert_shared_feed_forward_length", 5120);
+        kv_u32(&mut b, "qwen4exp.hyper_connection.count", 4);
+        kv_u32(&mut b, "qwen4exp.hyper_connection.low_rank", 32);
+        kv_u32(&mut b, "qwen4exp.ssm.conv_kernel", 4);
+        kv_u32(&mut b, "qwen4exp.ssm.inner_size", 4096);
+        kv_u32(&mut b, "qwen4exp.ssm.state_size", 128);
+        kv_u32(&mut b, "qwen4exp.ssm.time_step_rank", 32);
+        kv_u32(&mut b, "qwen4exp.ssm.group_count", 4);
+        kv_u32(&mut b, "qwen4exp.full_attention_interval", 4);
+        kv_u32(&mut b, "qwen4exp.attention.indexer.head_count", 64);
+        kv_u32(&mut b, "qwen4exp.attention.indexer.key_length", 128);
+        kv_u32(&mut b, "qwen4exp.attention.indexer.top_k", 2048);
+        // tokens (vocab)
+        put_string(&mut b, b"tokenizer.ggml.tokens");
+        b.extend_from_slice(&9u32.to_le_bytes());
+        b.extend_from_slice(&8u32.to_le_bytes());
+        b.extend_from_slice(&2u64.to_le_bytes());
+        put_string(&mut b, b"a");
+        put_string(&mut b, b"b");
+        while b.len() % 32 != 0 {
+            b.push(0);
+        }
+
+        let g = Gguf::parse(b).unwrap();
+        let c = Config::from_gguf(&g).unwrap();
+        assert!(c.is_qwen4exp());
+        assert_eq!(c.n_layer, 40);
+        assert_eq!(c.hc_mult, 4);
+        assert_eq!(c.hc_dim(), 8192);
+        assert_eq!(c.hc_low_rank, 32);
+        assert_eq!(c.n_expert, 256);
+        assert_eq!(c.n_expert_used, 8);
+        assert_eq!(c.n_ff_exp.len(), 40);
+        assert!(c.n_ff_exp.iter().all(|&x| x == 1024));
+        assert_eq!(c.n_ff_shexp, 5120);
+        assert_eq!(c.ssm_d_state, 128);
+        assert_eq!(c.ssm_n_group, 4);
+        assert!(c.is_recurrent(0) && c.is_recurrent(1) && c.is_recurrent(2));
+        assert!(!c.is_recurrent(3));
+        assert!(c.is_recurrent(4));
+        assert_eq!(c.indexer_heads, 64);
+        assert_eq!(c.indexer_top_k, 2048);
     }
 }

@@ -15,7 +15,7 @@
 //! tokenizer entries, so we keep them as bytes).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::quant::GgmlType;
@@ -101,8 +101,10 @@ pub struct TensorInfo {
     /// Dimensions exactly as stored in the file (fastest-varying first).
     pub dims: Vec<u64>,
     pub ty: GgmlType,
-    /// Byte offset relative to the start of the tensor data section.
+    /// Byte offset relative to the start of the tensor data section of its shard.
     pub offset: u64,
+    /// Index of the shard (file) this tensor lives in; 0 for single files.
+    pub shard: usize,
 }
 
 impl TensorInfo {
@@ -115,24 +117,129 @@ impl TensorInfo {
     }
 }
 
-/// A parsed GGUF file (header + raw data kept in memory).
+/// Backing bytes of one GGUF file or shard: owned (in-memory parses/tests)
+/// or memory-mapped (real files, so a 28 GB model does not need 28 GB of RAM).
+pub enum ShardData {
+    Owned(Vec<u8>),
+    Mapped(memmap2::Mmap),
+}
+
+impl ShardData {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            ShardData::Owned(v) => v,
+            ShardData::Mapped(m) => m,
+        }
+    }
+}
+
+/// One physical file of a (possibly split) GGUF model.
+pub struct Shard {
+    data: ShardData,
+    tensor_data_offset: u64,
+}
+
+impl Shard {
+    fn as_slice(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+}
+
+struct ParsedHeader {
+    version: u32,
+    metadata: Vec<(String, MetaValue)>,
+    tensors: Vec<TensorInfo>,
+    alignment: u64,
+    tensor_data_offset: u64,
+}
+
+/// A parsed GGUF file (header + tensor metadata; weight bytes stay in the
+/// memory-mapped shards and are paged in on demand).
 pub struct Gguf {
     pub version: u32,
     pub metadata: Vec<(String, MetaValue)>,
     pub tensors: Vec<TensorInfo>,
     pub alignment: u64,
+    /// Offset of tensor data in the *first* shard (kept for compatibility).
     pub tensor_data_offset: u64,
-    data: Vec<u8>,
+    shards: Vec<Shard>,
 }
 
 impl Gguf {
+    /// Open a GGUF file, memory-mapped. If the file name follows the split
+    /// convention (`name-00001-of-00002.gguf`), all shards are loaded and
+    /// merged transparently.
     pub fn open(path: impl AsRef<Path>) -> Result<Gguf> {
-        let bytes = fs::read(path)?;
-        Self::parse(bytes)
+        let path = path.as_ref();
+        match split_paths(path) {
+            Some(paths) => Self::open_shards(&paths),
+            None => Self::open_shards(&[path.to_path_buf()]),
+        }
     }
 
+    fn open_shards(paths: &[PathBuf]) -> Result<Gguf> {
+        let mut shards = Vec::with_capacity(paths.len());
+        let mut metadata: Vec<(String, MetaValue)> = Vec::new();
+        let mut tensors: Vec<TensorInfo> = Vec::new();
+        let mut version = 0u32;
+        let mut alignment = 32u64;
+        let mut first_offset = 0u64;
+
+        for (idx, p) in paths.iter().enumerate() {
+            let file = fs::File::open(p)
+                .map_err(|e| Error::Format(format!("cannot open {}: {e}", p.display())))?;
+            let mmap = unsafe { memmap2::Mmap::map(&file) }
+                .map_err(|e| Error::Format(format!("cannot mmap {}: {e}", p.display())))?;
+            let h = Self::parse_header(mmap.as_ref(), idx)?;
+            if idx == 0 {
+                version = h.version;
+                alignment = h.alignment;
+                first_offset = h.tensor_data_offset;
+                metadata = h.metadata;
+            } else {
+                // later shards repeat the metadata; keep only missing keys
+                for (k, v) in h.metadata {
+                    if !metadata.iter().any(|(ek, _)| *ek == k) {
+                        metadata.push((k, v));
+                    }
+                }
+            }
+            tensors.extend(h.tensors);
+            shards.push(Shard {
+                data: ShardData::Mapped(mmap),
+                tensor_data_offset: h.tensor_data_offset,
+            });
+        }
+
+        Ok(Gguf {
+            version,
+            metadata,
+            tensors,
+            alignment,
+            tensor_data_offset: first_offset,
+            shards,
+        })
+    }
+
+    /// Parse an in-memory GGUF (single shard).
     pub fn parse(bytes: Vec<u8>) -> Result<Gguf> {
-        let mut c = Cursor::new(&bytes);
+        let h = Self::parse_header(&bytes, 0)?;
+        let offset = h.tensor_data_offset;
+        Ok(Gguf {
+            version: h.version,
+            metadata: h.metadata,
+            tensors: h.tensors,
+            alignment: h.alignment,
+            tensor_data_offset: offset,
+            shards: vec![Shard {
+                data: ShardData::Owned(bytes),
+                tensor_data_offset: offset,
+            }],
+        })
+    }
+
+    fn parse_header(bytes: &[u8], shard: usize) -> Result<ParsedHeader> {
+        let mut c = Cursor::new(bytes);
 
         let magic = c.read_u32()?;
         if magic != GGUF_MAGIC {
@@ -174,6 +281,7 @@ impl Gguf {
                 dims,
                 ty,
                 offset,
+                shard,
             });
         }
 
@@ -208,13 +316,12 @@ impl Gguf {
             }
         }
 
-        Ok(Gguf {
+        Ok(ParsedHeader {
             version,
             metadata,
             tensors,
             alignment,
             tensor_data_offset,
-            data: bytes,
         })
     }
 
@@ -229,23 +336,56 @@ impl Gguf {
         self.tensors.iter().find(|t| t.name == name)
     }
 
-    /// Raw bytes of a tensor.
+    /// Raw bytes of a tensor (in whichever shard it lives).
     pub fn tensor_data(&self, info: &TensorInfo) -> &[u8] {
-        let start = self.tensor_data_offset as usize + info.offset as usize;
-        &self.data[start..start + info.nbytes() as usize]
+        let shard = &self.shards[info.shard];
+        let start = shard.tensor_data_offset as usize + info.offset as usize;
+        &shard.as_slice()[start..start + info.nbytes() as usize]
     }
 
     pub fn tensor_data_by_name(&self, name: &str) -> Option<&[u8]> {
         self.tensor_info(name).map(|t| self.tensor_data(t))
     }
 
+    /// Bytes of the first shard.
     pub fn file_data(&self) -> &[u8] {
-        &self.data
+        self.shards[0].as_slice()
+    }
+
+    /// Number of physical shards this model was loaded from.
+    pub fn n_shards(&self) -> usize {
+        self.shards.len()
     }
 }
 
 fn align_up(v: u64, a: u64) -> u64 {
     (v + a - 1) & !(a - 1)
+}
+
+/// If `path` looks like a GGUF split shard (`<prefix>-00001-of-00002.gguf`),
+/// return the paths of all shards in order.
+pub fn split_paths(path: &Path) -> Option<Vec<PathBuf>> {
+    let fname = path.file_name()?.to_str()?;
+    let stem = fname.strip_suffix(".gguf")?;
+    let (head, count_s) = stem.split_once("-of-")?;
+    let count: u32 = count_s.parse().ok()?;
+    let (prefix, idx_s) = head.rsplit_once('-')?;
+    let idx: u32 = idx_s.parse().ok()?;
+    if count < 2 || idx < 1 || idx > count {
+        return None;
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let width = count_s.len().max(5);
+    Some(
+        (1..=count)
+            .map(|i| {
+                dir.join(format!(
+                    "{prefix}-{i:0width$}-of-{count:0width$}.gguf",
+                    width = width
+                ))
+            })
+            .collect(),
+    )
 }
 
 struct Cursor<'a> {
@@ -479,5 +619,56 @@ mod tests {
         let mut b = synthetic_gguf();
         b.truncate(b.len() - 10);
         assert!(Gguf::parse(b).is_err());
+    }
+
+    fn minimal_gguf(tensor_name: &str, values: &[f32]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&1u64.to_le_bytes()); // tensor count
+        b.extend_from_slice(&0u64.to_le_bytes()); // kv count
+        put_string(&mut b, tensor_name.as_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&(values.len() as u64).to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes()); // F32
+        b.extend_from_slice(&0u64.to_le_bytes());
+        while b.len() % 32 != 0 {
+            b.push(0);
+        }
+        for v in values {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn split_shards_merge() {
+        let dir = std::env::temp_dir().join(format!("forge_split_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shards = ["model-00001-of-00002.gguf", "model-00002-of-00002.gguf"];
+        std::fs::write(dir.join(shards[0]), minimal_gguf("a.weight", &[1.0, 2.0])).unwrap();
+        std::fs::write(dir.join(shards[1]), minimal_gguf("b.weight", &[3.0])).unwrap();
+
+        // opening any shard loads the whole split model
+        let g = Gguf::open(dir.join(shards[0])).unwrap();
+        assert_eq!(g.n_shards(), 2);
+        let a = g.tensor_info("a.weight").unwrap();
+        assert_eq!(a.shard, 0);
+        let b = g.tensor_info("b.weight").unwrap();
+        assert_eq!(b.shard, 1);
+        let va: Vec<f32> = g
+            .tensor_data(a)
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let vb: Vec<f32> = g
+            .tensor_data(b)
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(va, vec![1.0, 2.0]);
+        assert_eq!(vb, vec![3.0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

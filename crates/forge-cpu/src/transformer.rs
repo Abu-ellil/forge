@@ -28,6 +28,15 @@ impl<'a> Engine<'a> {
     pub fn new_with_ctx(g: &'a Gguf, max_ctx: usize) -> Result<Self> {
         let mut cfg = Config::from_gguf(g)?;
         cfg.n_ctx = cfg.n_ctx.min(max_ctx);
+        if cfg.is_qwen4exp() {
+            return Err(Error::Unsupported(
+                "qwen4exp (Qwen4) inference is not implemented yet: hyper-connections, \
+                 GatedDeltaNet linear-attention layers, QSA indexer attention and PLE \
+                 n-gram embeddings are still missing. Loading (mmap/split) and config \
+                 parsing for this architecture are done; the forward pass is next."
+                    .into(),
+            ));
+        }
         if cfg.n_embd != cfg.n_head * cfg.head_dim {
             return Err(Error::Unsupported(format!(
                 "n_embd {} != n_head {} * head_dim {}",
