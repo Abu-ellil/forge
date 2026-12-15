@@ -48,16 +48,24 @@ impl MetaValue {
         }
     }
 
-    pub fn as_u64(&self) -> Option<u64> {
+    pub fn as_usize(&self) -> Option<usize> {
         match self {
-            MetaValue::U64(v) => Some(*v),
-            MetaValue::U32(v) => Some(*v as u64),
+            MetaValue::U64(v) => Some(*v as usize),
+            MetaValue::U32(v) => Some(*v as usize),
+            MetaValue::I32(v) if *v >= 0 => Some(*v as usize),
+            MetaValue::I64(v) if *v >= 0 => Some(*v as usize),
             _ => None,
         }
     }
 
-    pub fn as_usize(&self) -> Option<usize> {
-        self.as_u64().map(|v| v as usize)
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            MetaValue::U64(v) => Some(*v),
+            MetaValue::U32(v) => Some(*v as u64),
+            MetaValue::I32(v) if *v >= 0 => Some(*v as u64),
+            MetaValue::I64(v) if *v >= 0 => Some(*v as u64),
+            _ => None,
+        }
     }
 
     pub fn as_f32(&self) -> Option<f32> {

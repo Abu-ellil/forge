@@ -1,4 +1,4 @@
-//! Qwen4 (`qwen4exp`) forward pass on the CPU.
+﻿//! Qwen4 (`qwen4exp`) forward pass on the CPU.
 //!
 //! Format of the residual stream: `hc` parallel streams of width `n_embd`
 //! (stream-major), mixed down before each sublayer and scattered back after
@@ -245,8 +245,23 @@ impl<'a> Qwen4Engine<'a> {
         Ok(())
     }
 
-    /// GatedDeltaNet linear attention for one token (decode step).
-    fn linear_attn(&mut self, cur: &[f32], il: usize, out: &mut [f32]) -> Result<()> {
+/// Qwen4 uses IM-RoPE over `rope_dim` (64) dimensions, pairing element `i`
+/// with `i + rope_dim/2`; the exponent is `-2*i/rope_dim`.
+fn rope_qwen(x: &mut [f32], pos: usize, theta_base: f32, rope_dim: usize) {
+    let d = rope_dim.min(x.len());
+    let half = d / 2;
+    for i in 0..half {
+        let theta = pos as f32 * theta_base.powf(-2.0 * i as f32 / d as f32);
+        let (s, c) = theta.sin_cos();
+        let x0 = x[i];
+        let x1 = x[i + half];
+        x[i] = x0 * c - x1 * s;
+        x[i + half] = x0 * s + x1 * c;
+    }
+}
+
+/// GatedDeltaNet linear attention for one token (decode step).
+fn linear_attn(&mut self, cur: &[f32], il: usize, out: &mut [f32]) -> Result<()> {
         let cfg = &self.cfg;
         let d = cfg.ssm_d_state;
         let n_k_heads = cfg.ssm_n_group;
@@ -641,13 +656,13 @@ impl<'a> Qwen4Engine<'a> {
             let seg: Vec<f32> = qvec[h * hd..(h + 1) * hd].to_vec();
             rms_norm(&seg, &q_norm_w, eps, &mut tmp);
             qvec[h * hd..(h + 1) * hd].copy_from_slice(&tmp);
-            crate::ops::rope(&mut qvec[h * hd..h * hd + rope_len(hd)], pos, theta);
+            Self::rope_qwen(&mut qvec[h * hd..(h + 1) * hd], pos, theta, rope_dim);
         }
         for h in 0..n_head_kv {
             let seg: Vec<f32> = kvec[h * hd..(h + 1) * hd].to_vec();
             rms_norm(&seg, &k_norm_w, eps, &mut tmp);
             kvec[h * hd..(h + 1) * hd].copy_from_slice(&tmp);
-            crate::ops::rope(&mut kvec[h * hd..h * hd + rope_len(hd)], pos, theta);
+            Self::rope_qwen(&mut kvec[h * hd..(h + 1) * hd], pos, theta, rope_dim);
         }
 
         // store KV for this position
@@ -669,6 +684,7 @@ impl<'a> Qwen4Engine<'a> {
         let use_indexer = ratio > 0
             && idx_dim > 0
             && idx_heads > 0
+            && std::env::var("FORGE_QWEN4_NO_INDEXER").is_err()
             && self.tm.get(&format!("{p}.indexer.k_proj.weight")).is_some();
         if use_indexer {
             let mut k_raw = vec![0f32; idx_dim];
@@ -693,9 +709,9 @@ impl<'a> Qwen4Engine<'a> {
                 let seg: Vec<f32> = q_idx[h * idx_dim..(h + 1) * idx_dim].to_vec();
                 rms_norm(&seg, &q_norm_w, eps, &mut itmp);
                 q_idx[h * idx_dim..(h + 1) * idx_dim].copy_from_slice(&itmp);
-                if rd >= 2 {
-                    crate::ops::rope(&mut q_idx[h * idx_dim..h * idx_dim + rd], pos, theta);
-                }
+                    if rd >= 2 {
+                        Self::rope_qwen(&mut q_idx[h * idx_dim..(h + 1) * idx_dim], pos, theta, rd);
+                    }
             }
 
             let inv_sqrt = 1.0 / (idx_dim as f32).sqrt();
@@ -815,8 +831,25 @@ impl<'a> Qwen4Engine<'a> {
         let mut attn_out = vec![0f32; n];
         let mut ffn_out = vec![0f32; n];
 
+        if std::env::var("FORGE_DEBUG").is_ok() {
+            eprintln!(
+                "qwen4: trunk={} recurrent={:?} ratios={:?} ple={:?} rope_dim={} hc={} idx={}/{}/{}",
+                n_layer,
+                &self.cfg.recurrent[..n_layer.min(self.cfg.recurrent.len())],
+                &self.cfg.compress_ratios[..n_layer.min(self.cfg.compress_ratios.len())],
+                self.cfg.ple_layers,
+                self.cfg.rope_dim,
+                hc,
+                self.cfg.indexer_heads,
+                self.cfg.indexer_dim,
+                self.cfg.indexer_top_k
+            );
+        }
+
         for il in 0..n_layer {
-            if self.cfg.ple_layers.contains(&il) {
+            // Debug switches: disable one path at a time to localize mismatches.
+            let skip_ple = std::env::var("FORGE_QWEN4_NO_PLE").is_ok();
+            if self.cfg.ple_layers.contains(&il) && !skip_ple {
                 self.ple_step(il, token)?;
             }
             let p = |s: &str| format!("blk.{il}.{s}");

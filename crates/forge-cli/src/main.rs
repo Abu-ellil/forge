@@ -129,7 +129,19 @@ fn real_main() -> Result<(), String> {
         "info" => {
             for (k, v) in &g.metadata {
                 let s = match v {
-                    MetaValue::Array(a) => format!("[array of {}]", a.len()),
+                    MetaValue::Array(a) => {
+                        if a.len() <= 8 {
+                            format!(
+                                "[{}]",
+                                a.iter()
+                                    .map(|v| format!("{v:?}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        } else {
+                            format!("[array of {}]", a.len())
+                        }
+                    },
                     MetaValue::Str(b) => match std::str::from_utf8(b) {
                         Ok(s) if s.len() < 80 => s.to_string(),
                         _ => format!("<{} bytes>", b.len()),
