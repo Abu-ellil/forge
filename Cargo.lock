@@ -1251,8 +1251,10 @@ dependencies = [
 name = "forge-cpu"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "forge-core",
  "rayon",
+ "wgpu 31.0.1",
 ]
 
 [[package]]

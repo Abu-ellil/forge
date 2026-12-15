@@ -3,6 +3,7 @@
 //! This is the correctness baseline: it is simple, scalar and easy to debug.
 //! The Vulkan backend is validated against the logits produced here.
 
+pub mod gpu_mv;
 pub mod matmul;
 pub mod ops;
 pub mod qwen4;

@@ -99,7 +99,16 @@ options:
 }
 
 fn main() -> ExitCode {
-    match real_main() {
+    // Qwen4's decode path keeps several large activation buffers alive; give
+    // it a roomy stack instead of relying on the platform default.
+    let result = std::thread::Builder::new()
+        .name("forge-cli".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(real_main)
+        .expect("spawn forge-cli thread")
+        .join()
+        .unwrap_or_else(|_| Err("worker thread panicked".into()));
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -230,6 +239,15 @@ fn real_main() -> Result<(), String> {
             {
                 let mut eng = Qwen4Engine::new_with_ctx(&g, args.ctx.unwrap_or(usize::MAX))
                     .map_err(|e| e.to_string())?;
+                if std::env::var("FORGE_QWEN4_GPU").is_ok() {
+                    match forge_cpu::gpu_mv::GpuMatvec::new() {
+                        Ok(gpu) => {
+                            eprintln!("qwen4: Vulkan matvec backend enabled");
+                            *eng.gpu.borrow_mut() = Some(gpu);
+                        }
+                        Err(e) => eprintln!("qwen4: GPU unavailable ({e}), using CPU"),
+                    }
+                }
                 eprintln!(
                     "arch {} layers {} embd {} hc {} experts {} ff-exp {:?} ctx {}",
                     eng.cfg.arch,

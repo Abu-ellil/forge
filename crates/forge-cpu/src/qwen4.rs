@@ -17,6 +17,7 @@
 use forge_core::gguf::Gguf;
 use forge_core::model::{Config, TensorMap};
 use forge_core::quant::dequantize;
+use forge_core::quant::GgmlType;
 use forge_core::{Error, Result};
 
 use crate::matmul::matvec;
@@ -47,6 +48,8 @@ pub struct Qwen4Engine<'a> {
     ple_hist: Vec<Vec<f32>>,
     /// Recent tokens, kept for the PLE n-gram hashing.
     token_hist: Vec<u32>,
+    /// Optional Vulkan matvec backend; control flow stays on the CPU.
+    pub gpu: std::cell::RefCell<Option<crate::gpu_mv::GpuMatvec>>,
 }
 
 impl<'a> Qwen4Engine<'a> {
@@ -103,6 +106,7 @@ impl<'a> Qwen4Engine<'a> {
             idx_k: vec![Vec::new(); n_trunk],
             ple_hist: vec![Vec::new(); n_trunk],
             token_hist: Vec::new(),
+            gpu: std::cell::RefCell::new(None),
         })
     }
 
@@ -139,7 +143,66 @@ impl<'a> Qwen4Engine<'a> {
 
     fn mm(&self, name: &str, x: &[f32], y: &mut [f32]) -> Result<()> {
         let ti = self.tm.require(name)?;
-        matvec(ti.ty, self.g.tensor_data(ti), x, y)
+        let data = self.g.tensor_data(ti);
+        matvec(ti.ty, data, x, y)
+    }
+
+    /// GPU matvec where available; falls back to CPU on any error.
+    fn mm_gpu(&self, name: &str, x: &[f32], y: &mut [f32]) -> Result<()> {
+        let ti = self.tm.require(name)?.clone();
+        let data = self.g.tensor_data(&ti);
+        let gpu_ok = matches!(
+            ti.ty,
+            GgmlType::F32
+                | GgmlType::F16
+                | GgmlType::BF16
+                | GgmlType::Iq4Nl
+                | GgmlType::Q8_0
+                | GgmlType::Q4_0
+                | GgmlType::Q4_1
+                | GgmlType::Q5_0
+                | GgmlType::Q5_1
+                | GgmlType::Q2K
+                | GgmlType::Q3K
+                | GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+                | GgmlType::Q8K
+        );
+        let big = (ti.dims[0] as u64) * (ti.dims[1] as u64) > 4_000_000;
+        if let Some(gpu) = self.gpu.borrow_mut().as_mut().filter(|_| gpu_ok && big) {
+            if std::env::var("FORGE_GPU_TRACE").is_ok() {
+                eprintln!("gpu matvec {name} {}x{} {}", ti.dims[0], ti.dims[1], ti.ty.name());
+            }
+            let r = gpu.matvec(
+                name,
+                ti.ty,
+                data,
+                ti.dims[0] as usize,
+                ti.dims[1] as usize,
+                x,
+                y,
+            );
+            if std::env::var("FORGE_GPU_TRACE").is_ok() {
+                eprintln!("gpu matvec {name} done");
+            }
+            if r.is_ok() {
+                if std::env::var("FORGE_GPU_VERIFY").is_ok() {
+                    let mut cpu = vec![0f32; y.len()];
+                    self.mm(name, x, &mut cpu)?;
+                    let mut max = 0f32;
+                    for i in 0..y.len() {
+                        max = max.max((cpu[i] - y[i]).abs());
+                    }
+                    if max > 1e-2 {
+                        eprintln!("GPU mismatch {name}: max {max:e} (n_in={}, n_out={})", ti.dims[0], ti.dims[1]);
+                    }
+                }
+                return Ok(());
+            }
+            eprintln!("gpu matvec '{name}' failed: {:?}; falling back to CPU", r.err());
+        }
+        self.mm(name, x, y)
     }
 
     /// Matvec against either a merged `[a | b]` weight or the two separate
@@ -155,12 +218,12 @@ impl<'a> Qwen4Engine<'a> {
     ) -> Result<()> {
         if self.tm.get(merged).is_some() {
             let mut tmp = vec![0f32; out_a.len() + out_b.len()];
-            self.mm(merged, x, &mut tmp)?;
+            self.mm_gpu(merged, x, &mut tmp)?;
             out_a.copy_from_slice(&tmp[..out_a.len()]);
             out_b.copy_from_slice(&tmp[out_a.len()..]);
         } else {
-            self.mm(a, x, out_a)?;
-            self.mm(b, x, out_b)?;
+            self.mm_gpu(a, x, out_a)?;
+            self.mm_gpu(b, x, out_b)?;
         }
         Ok(())
     }
@@ -181,8 +244,7 @@ impl<'a> Qwen4Engine<'a> {
     /// bottleneck, sigmoid gate collapse. Produces the mixed stream and the
     /// per-stream scatter weights (`inject`).
     #[allow(clippy::too_many_arguments)]
-    fn hc_mix(
-        &self,
+    fn hc_mix(&self,
         res: &[f32],
         norm_name: &str,
         down_name: &str,
@@ -212,7 +274,7 @@ impl<'a> Qwen4Engine<'a> {
         let mut lo = vec![0f32; hc_lr];
         if self.tm.get(down_inject_name).is_some() {
             let mut tmp = vec![0f32; hc_lr + hc];
-            self.mm(down_inject_name, &xn, &mut tmp)?;
+            self.mm_gpu(down_inject_name, &xn, &mut tmp)?;
             let inv = 1.0 / hc as f32;
             for v in tmp.iter_mut() {
                 *v *= inv;
@@ -220,13 +282,13 @@ impl<'a> Qwen4Engine<'a> {
             lo.copy_from_slice(&tmp[..hc_lr]);
             inject.copy_from_slice(&tmp[hc_lr..]);
         } else {
-            self.mm(down_name, &xn, &mut lo)?;
+            self.mm_gpu(down_name, &xn, &mut lo)?;
             let inv = 1.0 / hc as f32;
             for v in lo.iter_mut() {
                 *v *= inv;
             }
             if self.tm.get(inject_name).is_some() {
-                self.mm(inject_name, &xn, inject)?;
+                self.mm_gpu(inject_name, &xn, inject)?;
                 let inv = 1.0 / hc as f32;
                 for v in inject.iter_mut() {
                     *v *= inv;
@@ -240,7 +302,7 @@ impl<'a> Qwen4Engine<'a> {
         }
 
         let mut gate = vec![0f32; cfg.hc_dim()];
-        self.mm(up_name, &lo, &mut gate)?;
+        self.mm_gpu(up_name, &lo, &mut gate)?;
         hc_mix_collapse(&xn, &gate, hc, n, mixed);
         Ok(())
     }
@@ -358,7 +420,7 @@ fn linear_attn(&mut self, cur: &[f32], il: usize, out: &mut [f32]) -> Result<()>
             }
         }
 
-        self.mm(&p("ssm_out.weight"), &normed, out)
+        self.mm_gpu(&p("ssm_out.weight"), &normed, out)
     }
 
     /// Qwen4 FFN: softmax-routed MoE + sigmoid-gated shared expert (or dense).
@@ -372,20 +434,20 @@ fn linear_attn(&mut self, cur: &[f32], il: usize, out: &mut [f32]) -> Result<()>
             let n_ff = cfg.n_ff;
             let mut gate = vec![0f32; n_ff];
             let mut up = vec![0f32; n_ff];
-            self.mm(&p("ffn_gate.weight"), cur, &mut gate)?;
-            self.mm(&p("ffn_up.weight"), cur, &mut up)?;
+            self.mm_gpu(&p("ffn_gate.weight"), cur, &mut gate)?;
+            self.mm_gpu(&p("ffn_up.weight"), cur, &mut up)?;
             for i in 0..n_ff {
                 gate[i] = silu(gate[i]) * up[i];
             }
             let mut down = vec![0f32; n_embd];
-            self.mm(&p("ffn_down.weight"), &gate, &mut down)?;
+            self.mm_gpu(&p("ffn_down.weight"), &gate, &mut down)?;
             out.copy_from_slice(&down);
             return Ok(());
         }
 
         let n_ff_exp = cfg.n_ff_exp.get(il).copied().unwrap_or(cfg.n_ff);
         let mut logits = vec![0f32; cfg.n_expert];
-        self.mm(&p("ffn_gate_inp.weight"), cur, &mut logits)?;
+        self.mm_gpu(&p("ffn_gate_inp.weight"), cur, &mut logits)?;
         softmax(&mut logits);
 
         let mut idx: Vec<usize> = (0..cfg.n_expert).collect();
@@ -436,13 +498,13 @@ fn linear_attn(&mut self, cur: &[f32], il: usize, out: &mut [f32]) -> Result<()>
             let n_ff_shexp = if cfg.n_ff_shexp > 0 { cfg.n_ff_shexp } else { n_ff_exp };
             let mut g = vec![0f32; n_ff_shexp];
             let mut u = vec![0f32; n_ff_shexp];
-            self.mm(&p("ffn_gate_shexp.weight"), cur, &mut g)?;
-            self.mm(&p("ffn_up_shexp.weight"), cur, &mut u)?;
+            self.mm_gpu(&p("ffn_gate_shexp.weight"), cur, &mut g)?;
+            self.mm_gpu(&p("ffn_up_shexp.weight"), cur, &mut u)?;
             for i in 0..n_ff_shexp {
                 g[i] = silu(g[i]) * u[i];
             }
             let mut dvec = vec![0f32; n_embd];
-            self.mm(&p("ffn_down_shexp.weight"), &g, &mut dvec)?;
+            self.mm_gpu(&p("ffn_down_shexp.weight"), &g, &mut dvec)?;
 
             let gate_w = self.tensor_f32(&p("ffn_gate_inp_shexp.weight"))?;
             let mut dot = 0f32;
@@ -528,8 +590,8 @@ fn linear_attn(&mut self, cur: &[f32], il: usize, out: &mut [f32]) -> Result<()>
 
         let mut key = vec![0f32; hc_dim];
         let mut value = vec![0f32; n];
-        self.mm(&p("ple_key.weight"), &emb, &mut key)?;
-        self.mm(&p("ple_value.weight"), &emb, &mut value)?;
+        self.mm_gpu(&p("ple_key.weight"), &emb, &mut key)?;
+        self.mm_gpu(&p("ple_value.weight"), &emb, &mut value)?;
 
         let res_snapshot = self.res_hc.clone();
         let mut key_g = vec![0f32; hc_dim];
@@ -633,7 +695,7 @@ fn linear_attn(&mut self, cur: &[f32], il: usize, out: &mut [f32]) -> Result<()>
 
         // wq packs [q | gate] per head
         let mut wq = vec![0f32; 2 * n_head * hd];
-        self.mm(&format!("{p}.attn_q.weight"), cur, &mut wq)?;
+        self.mm_gpu(&format!("{p}.attn_q.weight"), cur, &mut wq)?;
         let mut qvec = vec![0f32; n_head * hd];
         let mut gate = vec![0f32; n_head * hd];
         for h in 0..n_head {
@@ -642,8 +704,8 @@ fn linear_attn(&mut self, cur: &[f32], il: usize, out: &mut [f32]) -> Result<()>
         }
         let mut kvec = vec![0f32; kv_dim];
         let mut vvec = vec![0f32; kv_dim];
-        self.mm(&format!("{p}.attn_k.weight"), cur, &mut kvec)?;
-        self.mm(&format!("{p}.attn_v.weight"), cur, &mut vvec)?;
+        self.mm_gpu(&format!("{p}.attn_k.weight"), cur, &mut kvec)?;
+        self.mm_gpu(&format!("{p}.attn_v.weight"), cur, &mut vvec)?;
 
         let rope_len = |dim: usize| {
             let d = rope_dim.min(dim);
@@ -688,7 +750,7 @@ fn linear_attn(&mut self, cur: &[f32], il: usize, out: &mut [f32]) -> Result<()>
             && self.tm.get(&format!("{p}.indexer.k_proj.weight")).is_some();
         if use_indexer {
             let mut k_raw = vec![0f32; idx_dim];
-            self.mm(&format!("{p}.indexer.k_proj.weight"), cur, &mut k_raw)?;
+            self.mm_gpu(&format!("{p}.indexer.k_proj.weight"), cur, &mut k_raw)?;
             {
                 let need = (pos + 1) * idx_dim;
                 if self.idx_k[il].len() < need {
@@ -702,7 +764,7 @@ fn linear_attn(&mut self, cur: &[f32], il: usize, out: &mut [f32]) -> Result<()>
             let k_norm_w = self.tensor_f32(&format!("{p}.indexer.k_norm.weight"))?;
             let q_norm_w = self.tensor_f32(&format!("{p}.indexer.q_norm.weight"))?;
             let mut q_idx = vec![0f32; idx_heads * idx_dim];
-            self.mm(&format!("{p}.indexer.q_proj.weight"), cur, &mut q_idx)?;
+            self.mm_gpu(&format!("{p}.indexer.q_proj.weight"), cur, &mut q_idx)?;
             let rd = rope_len(idx_dim);
             let mut itmp = vec![0f32; idx_dim];
             for h in 0..idx_heads {
@@ -796,7 +858,7 @@ fn linear_attn(&mut self, cur: &[f32], il: usize, out: &mut [f32]) -> Result<()>
             }
         }
 
-        self.mm(&format!("{p}.attn_output.weight"), &attnout, out)
+        self.mm_gpu(&format!("{p}.attn_output.weight"), &attnout, out)
     }
 
     fn embed(&self, token: u32, out: &mut [f32]) -> Result<()> {
@@ -900,9 +962,9 @@ fn linear_attn(&mut self, cur: &[f32], il: usize, out: &mut [f32]) -> Result<()>
 
         let mut logits = vec![0f32; n_vocab];
         if self.tm.get("output.weight").is_some() {
-            self.mm("output.weight", &mixed, &mut logits)?;
+            self.mm_gpu("output.weight", &mixed, &mut logits)?;
         } else {
-            self.mm("token_embd.weight", &mixed, &mut logits)?;
+            self.mm_gpu("token_embd.weight", &mixed, &mut logits)?;
         }
 
         self.pos += 1;
